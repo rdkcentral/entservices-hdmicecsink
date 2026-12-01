@@ -3713,9 +3713,10 @@ void HdmiCecSinkImplementation::InitializeAfterDSReady()
     m_sendKeyEventThreadExit = false;
     m_sendKeyEventThread = std::thread(threadSendKeyEvent);
 
-    /* marking as intended */
-    /* coverity[MISSING_LOCK : FALSE] */
-    m_currentArcRoutingState = ARC_STATE_ARC_TERMINATED;
+    {
+        std::lock_guard<std::mutex> lock(m_arcRoutingStateMutex);
+        m_currentArcRoutingState = ARC_STATE_ARC_TERMINATED;
+    }
     m_semSignaltoArcRoutingThread.acquire();
     m_arcRoutingThread = std::thread(threadArcRouting);
 

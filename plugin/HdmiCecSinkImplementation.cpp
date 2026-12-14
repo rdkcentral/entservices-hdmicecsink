@@ -116,7 +116,7 @@ namespace WPEFramework
         HdmiCecSinkImplementation* HdmiCecSinkImplementation::_instance = nullptr;
         static int libcecInitStatus = 0;
 
-//=========================================== HdmiCecSinkFrameListene =========================================
+//=========================================== HdmiCecSinkFrameListener =========================================
         void HdmiCecSinkFrameListener::notify(const CECFrame &in) const {
                 const uint8_t *buf = NULL;
                 char strBuffer[512] = {0}; 

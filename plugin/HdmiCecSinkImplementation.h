@@ -27,6 +27,9 @@
 #include "ccec/Messages.hpp"
 #include "ccec/MessageDecoder.hpp"
 #include "ccec/MessageProcessor.hpp"
+#include <core/Serialization.h>
+#include <messaging/TraceCategories.h>
+#include "UtilsLogging.h"
 
 #undef Assert // this define from Connection.hpp conflicts with WPEFramework
 

@@ -288,7 +288,7 @@ jobs:
         with:
           repository: rdkcentral/entservices-helpers
           path: entservices-helpers
-          ref: develop
+          ref: 1.0.11
 
       - name: Build entservices-helpers
         run: >

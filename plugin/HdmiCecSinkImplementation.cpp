@@ -597,7 +597,7 @@ namespace WPEFramework
              LOGINFO("Command: UserControlReleased message received from:%s \n",header.from.toString().c_str());
              HdmiCecSinkImplementation::_instance->SendKeyReleaseMsgEvent(header.from.toInt());
        }
-//=========================================== HdmiCecSinkImplementatio =========================================
+//=========================================== HdmiCecSinkImplementation =========================================
 
        HdmiCecSinkImplementation::HdmiCecSinkImplementation()
         : deviceList()

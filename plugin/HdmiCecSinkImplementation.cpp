@@ -713,7 +713,7 @@ namespace WPEFramework
             {
                 LOGERR("exception in thread join %s", e.what());
             }
-            // Unregister before Close() releases the cached sub-interface, otherwise DeviceSetting
+            // Unregister before Close() releases the cached sub-interface, otherwise DeviceSettings
             // is left holding a dangling HDMI-In notification sink forever (resource leak) — Close()
             // does NOT unregister notification sinks on our behalf.
             {

@@ -288,7 +288,7 @@ jobs:
         with:
           repository: rdkcentral/entservices-helpers
           path: entservices-helpers
-          ref: 1.0.11
+          ref: Nairisnotavailable-patch-1
 
       - name: Build entservices-helpers
         run: >

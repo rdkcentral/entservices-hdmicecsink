@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   validate:
-    uses: rdkcentral/build_tools_workflows/.github/workflows/pr-validate-release.yml@develop
+    uses: rdkcentral/build_tools_workflows/.github/workflows/pr-validate-release.yml@feature/RDKEMW-21092

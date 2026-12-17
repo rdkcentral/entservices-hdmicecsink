@@ -91,7 +91,7 @@ jobs:
         with:
           repository: rdkcentral/entservices-powermanager
           path: entservices-powermanager
-          ref: Nairisnotavailable-patch-1
+          ref: Nairisnotavailable-patch-2
 
       - name: Checkout entservices-hdmicecsink
         if: ${{ inputs.caller_source == 'local' }}

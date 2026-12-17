@@ -466,8 +466,8 @@ namespace WPEFramework
             AbortReason abortReason = msg.reason;
 
                         /* Using std::move on variables passed to reportFeatureAbortEvent is ineffective since reportFeatureAbortEvent takes const reference parameters */
-                        /* coverity[COPY_INSTEAD_OF_MOVE : FALSE] */ 
                         /* logicaladdress is fully initialized by LogicalAddress::LogicalAddress(int); the constructor body lives in the external ccec library and is not visible to Coverity, which conservatively reports the copy below as using an uninitialized "impl" member */
+		                /* coverity[COPY_INSTEAD_OF_MOVE : FALSE] */ 
                         /* coverity[uninit_use_in_call : FALSE] */
                         HdmiCecSinkImplementation::_instance->reportFeatureAbortEvent(logicaladdress,featureOpcode,abortReason);
 
@@ -488,8 +488,8 @@ namespace WPEFramework
                 LogicalAddress logicaladdress =header.from.toInt();
                 OpCode feature = msg.opCode();
                 /* Using std::move on variables passed to sendFeatureAbort is ineffective since sendFeatureAbort takes const reference parameters */
-                /* coverity[COPY_INSTEAD_OF_MOVE : FALSE] */
                 /* logicaladdress and reason are fully initialized by the LogicalAddress(int) / AbortReason(enum) converting constructors defined in the external ccec library; those bodies are not visible to Coverity, which conservatively reports the copy below as using an uninitialized "impl" member */
+				/* coverity[COPY_INSTEAD_OF_MOVE : FALSE] */
                 /* coverity[uninit_use_in_call : FALSE] */
                 HdmiCecSinkImplementation::_instance->sendFeatureAbort(logicaladdress, feature,reason);
          }

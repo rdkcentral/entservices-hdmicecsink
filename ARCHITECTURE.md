@@ -206,4 +206,4 @@ The plugin maintains persistent settings in `/opt/persistent/ds/cecData_2.json`:
 - **Device Discovery**: Full device enumeration within 5-10 seconds of bus connection
 - **Memory Footprint**: ~2-3 MB for implementation process
 - **CPU Usage**: Minimal (<1%) during idle, brief spikes during CEC activity
-- **Event Latency**: JSONRPC events dispatched within 50ms of CEC frame reception
+- **Event Latency**: JSONRPC events dispatched within 50ms of CEC frame reception in the usual case. For `onWakeupFromStandby`, the plugin first waits for the device to leave `DEEPSLEEP`, with a 1-second polling timeout. It dispatches the event even if the timeout expires while the device is still in `DEEPSLEEP`.

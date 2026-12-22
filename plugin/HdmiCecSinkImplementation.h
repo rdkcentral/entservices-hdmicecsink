@@ -542,6 +542,7 @@ private:
             void updateActiveSource(const int logical_address, const ActiveSource &source );
             void updateTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
+            void waitForDeepSleepExit() const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);

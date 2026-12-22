@@ -154,7 +154,7 @@ The plugin exposes a comprehensive JSONRPC API for application integration:
 - CEC command transmission: < 50ms typical
 - Device discovery: 2-5 seconds for full bus enumeration
 - API call latency: < 100ms for most operations
-- Event notification delay: < 50ms from hardware event to JSONRPC event
+- Event notification delay: < 50ms from hardware event to JSONRPC event in the usual case. The `onWakeupFromStandby` notification can be delayed while the TV exits deep sleep. The wait times out after 1 second, and the notification is sent even if the TV is still in deep sleep.
 
 **Reliability**
 - Automatic retry mechanism for critical commands (up to 3 attempts)

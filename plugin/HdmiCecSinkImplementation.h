@@ -540,8 +540,14 @@ private:
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
             void updateActiveSource(const int logical_address, const ActiveSource &source );
+            void processActiveSource(const int logical_address, const ActiveSource &source);
             void updateTextViewOn(const int logicalAddress);
+            void processTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
+            void processImageViewOn(const int logicalAddress);
+            void requestWakeupFromStandby(const int logicalAddress);
+            void notifyWakeupFromStandby(const int logicalAddress) const;
+            void waitForDeepSleepExit();
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -614,6 +620,67 @@ private:
                 HdmiCecSinkImplementation* _impl;
                 Event _event;
                 const ParamsType _params;
+            };
+
+            // Defer the entire CEC wake handler to a worker thread when started in DEEPSLEEP:
+            // Dispatch() waits (bounded) for DeepSleep-exit, then runs the normal handling, so
+            // the CEC receive callback itself is never blocked. RDKTV-40954.
+            class EXTERNAL ImageViewOnJob : public Core::IDispatch {
+            protected:
+                ImageViewOnJob(HdmiCecSinkImplementation* impl, int logicalAddress)
+                    : _impl(impl), _logicalAddress(logicalAddress)
+                { if (_impl != nullptr) _impl->AddRef(); }
+            public:
+                ImageViewOnJob() = delete;
+                ImageViewOnJob(const ImageViewOnJob&) = delete;
+                ImageViewOnJob& operator=(const ImageViewOnJob&) = delete;
+                ~ImageViewOnJob() { if (_impl != nullptr) _impl->Release(); }
+                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress) {
+                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<ImageViewOnJob>::Create(impl, logicalAddress));
+                }
+                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processImageViewOn(_logicalAddress); }
+            private:
+                HdmiCecSinkImplementation* _impl;
+                int _logicalAddress;
+            };
+
+            class EXTERNAL TextViewOnJob : public Core::IDispatch {
+            protected:
+                TextViewOnJob(HdmiCecSinkImplementation* impl, int logicalAddress)
+                    : _impl(impl), _logicalAddress(logicalAddress)
+                { if (_impl != nullptr) _impl->AddRef(); }
+            public:
+                TextViewOnJob() = delete;
+                TextViewOnJob(const TextViewOnJob&) = delete;
+                TextViewOnJob& operator=(const TextViewOnJob&) = delete;
+                ~TextViewOnJob() { if (_impl != nullptr) _impl->Release(); }
+                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress) {
+                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<TextViewOnJob>::Create(impl, logicalAddress));
+                }
+                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processTextViewOn(_logicalAddress); }
+            private:
+                HdmiCecSinkImplementation* _impl;
+                int _logicalAddress;
+            };
+
+            class EXTERNAL ActiveSourceJob : public Core::IDispatch {
+            protected:
+                ActiveSourceJob(HdmiCecSinkImplementation* impl, int logicalAddress, const ActiveSource& source)
+                    : _impl(impl), _logicalAddress(logicalAddress), _source(source)
+                { if (_impl != nullptr) _impl->AddRef(); }
+            public:
+                ActiveSourceJob() = delete;
+                ActiveSourceJob(const ActiveSourceJob&) = delete;
+                ActiveSourceJob& operator=(const ActiveSourceJob&) = delete;
+                ~ActiveSourceJob() { if (_impl != nullptr) _impl->Release(); }
+                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress, const ActiveSource& source) {
+                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<ActiveSourceJob>::Create(impl, logicalAddress, source));
+                }
+                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processActiveSource(_logicalAddress, _source); }
+            private:
+                HdmiCecSinkImplementation* _impl;
+                int _logicalAddress;
+                ActiveSource _source;
             };
 
         private:

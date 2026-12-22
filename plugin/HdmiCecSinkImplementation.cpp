@@ -1870,6 +1870,10 @@ namespace WPEFramework
             if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
             {
+                // Let a concurrent DEEPSLEEP->LIGHT_SLEEP transition settle first, so IUI's
+                // SetPowerState(ON) below doesn't race with it. RDKTV-40954.
+                _instance->waitForDeepSleepExit();
+
                 /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
                 std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
                 while (index != _hdmiCecSinkNotifications.end()) {
@@ -1901,6 +1905,10 @@ namespace WPEFramework
             if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
             {
+                    // Let a concurrent DEEPSLEEP->LIGHT_SLEEP transition settle first, so IUI's
+                    // SetPowerState(ON) below doesn't race with it. RDKTV-40954.
+                    _instance->waitForDeepSleepExit();
+
                     /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
                     std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
                     while (index != _hdmiCecSinkNotifications.end()) {
@@ -1915,6 +1923,25 @@ namespace WPEFramework
             }
         }
 
+        void HdmiCecSinkImplementation::waitForDeepSleepExit() const
+        {
+            // Bounded poll: give PowerManager's internal DeepSleep-exit a short window to
+            // reach LIGHT_SLEEP before we notify IUI. RDKTV-40954.
+            if (!_powerManagerPlugin) {
+                return;
+            }
+            constexpr auto kPollInterval = std::chrono::milliseconds(50);
+            constexpr auto kMaxWait      = std::chrono::milliseconds(1000);
+            auto elapsed = std::chrono::milliseconds(0);
+            PowerState pwrStateCur  = WPEFramework::Exchange::IPowerManager::POWER_STATE_UNKNOWN;
+            PowerState pwrStatePrev = WPEFramework::Exchange::IPowerManager::POWER_STATE_UNKNOWN;
+            while (Core::ERROR_NONE == _powerManagerPlugin->GetPowerState(pwrStateCur, pwrStatePrev)
+                   && pwrStateCur == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP
+                   && elapsed < kMaxWait) {
+                std::this_thread::sleep_for(kPollInterval);
+                elapsed += kPollInterval;
+            }
+        }
 
         void HdmiCecSinkImplementation::updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr)
         {
@@ -2166,6 +2193,10 @@ namespace WPEFramework
                 if (_instance->deviceList[logical_address].m_isDevicePresent &&
                                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
                 {
+                     // Let a concurrent DEEPSLEEP->LIGHT_SLEEP transition settle first, so IUI's
+                     // SetPowerState(ON) below doesn't race with it. RDKTV-40954.
+                     _instance->waitForDeepSleepExit();
+
                      /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
                      std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
                      while (index != _hdmiCecSinkNotifications.end()) {

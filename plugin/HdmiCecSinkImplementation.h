@@ -36,8 +36,6 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
-#include <map>
-#include <utility>
 
 #include "UtilsLogging.h"
 #include <interfaces/IPowerManager.h>
@@ -548,17 +546,9 @@ private:
             void notifyImageViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
             void notifyTextViewOn(const int logicalAddress);
-            void requestWakeupFromStandby(const int logicalAddress);
+            // Polls (bounded) for DEEPSLEEP to clear before notifying, so the wake isn't
+            // signalled while PowerManager's own exit sequence may still be in flight.
             void notifyWakeupFromStandby(const int logicalAddress) const;
-
-            // Deferred notify retry: re-arms via Schedule() while DEEPSLEEP, else notifies.
-            // Track/Untrack/Cancel let CECDisable() revoke any still-pending retries.
-            static constexpr uint32_t kDeepSleepRetryIntervalMs = 50;
-            void handleDeferredCecNotify(Event ev, const int logicalAddress);
-            bool IsDeepSleepRetryCancelled() const { return m_deepSleepRetryCancelled.load(); }
-            void TrackPendingDeepSleepNotify(Event ev, const int logicalAddress, Core::ProxyType<Core::IDispatch> job);
-            void UntrackPendingDeepSleepNotify(Event ev, const int logicalAddress);
-            void CancelPendingDeepSleepRetries();
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -732,11 +722,6 @@ private:
         std::queue<SendKeyInfo> m_SendKeyQueue;
         std::condition_variable m_sendKeyCV;
         std::condition_variable m_ThreadExitCV;
-
-        /* Pending DEEPSLEEP notify-retry jobs, keyed by (event, logicalAddress). */
-        std::atomic<bool> m_deepSleepRetryCancelled{false};
-        std::mutex m_pendingDeepSleepJobsMutex;
-        std::map<std::pair<int, int>, Core::ProxyType<Core::IDispatch>> m_pendingDeepSleepNotifyJobs;
 
             /* DALS - Latency Values */
         uint8_t m_video_latency;

@@ -97,9 +97,6 @@ static AllDeviceTypes allDevicetype = ALL_DEVICE_TYPES;
 static std::vector<RcProfile> rcProfile = {RC_PROFILE_TV};
 static std::vector<DeviceFeatures> deviceFeatures = {DEVICE_FEATURES_TV};
 static std::atomic<WPEFramework::Exchange::IPowerManager::PowerState> devicePowerState{WPEFramework::Exchange::IPowerManager::POWER_STATE_ON};
-// -1 = no pending wakeup notification; otherwise the logical address to notify IUI about
-// once the device confirms it has left DEEPSLEEP. See RDKTV-40954.
-static std::atomic<int> pendingWakeupLogicalAddress{-1};
 
 #define KEY_UNSUPPORTED 0xFF
 
@@ -890,7 +887,12 @@ namespace WPEFramework
             * refreshes hdmiInputs/HdmiArcPortID but does not restart threads. */
             InitializeAfterDSReady();
         }
+       else if (ev == EV_NOTIFY_ACTIVE_SOURCE || ev == EV_NOTIFY_IMAGE_VIEW_ON || ev == EV_NOTIFY_TEXT_VIEW_ON) {
+           // Deferred CEC-wake notification; re-check DEEPSLEEP and notify or re-arm.
+           auto t = boost::get<std::tuple<int, int>>(params);
+           HdmiCecSinkImplementation::_instance->handleDeferredCecNotify(ev, std::get<0>(t));
        }
+      }
 
        void HdmiCecSinkImplementation::onPresentationLanguageChanged(const string& presentationLanguage)
        {
@@ -914,16 +916,6 @@ namespace WPEFramework
                     currentState, newState);
             LOGWARN(" m_logicalAddressAllocated 0x%x CEC enable status %d \n",_instance->m_logicalAddressAllocated,_instance->cecEnableStatus);
             devicePowerState.store(newState);
-
-            // Claim any pending CEC wakeup notification now that we've confirmed (via this
-            // event, not a guess) the device actually left DEEPSLEEP. exchange(-1) races
-            // safely against requestWakeupFromStandby()'s own check. RDKTV-40954.
-            if (newState != WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                const int pending = pendingWakeupLogicalAddress.exchange(-1);
-                if (pending != -1) {
-                    _instance->notifyWakeupFromStandby(pending);
-                }
-            }
 
             if(newState == WPEFramework::Exchange::IPowerManager::POWER_STATE_ON)
             {
@@ -1889,17 +1881,16 @@ namespace WPEFramework
             }
 
             if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                // Defer the entire handling to a worker thread (waits for DeepSleep-exit
-                // first), so this CEC callback is never blocked. RDKTV-40954.
-                LOGINFO("updateImageViewOn: device in DEEPSLEEP, deferring to worker pool, logicalAddress=%d", logicalAddress);
-                Core::IWorkerPool::Instance().Submit(ImageViewOnJob::Create(_instance, logicalAddress));
+                // Defer just the notification until DEEPSLEEP clears; never block this callback.
+                LOGINFO("updateImageViewOn: device in DEEPSLEEP, deferring notify to worker pool, logicalAddress=%d", logicalAddress);
+                _instance->dispatchEvent(EV_NOTIFY_IMAGE_VIEW_ON, std::make_tuple(logicalAddress, 0));
                 return;
             }
 
-            _instance->processImageViewOn(logicalAddress);
+            _instance->notifyImageViewOn(logicalAddress);
         }
 
-        void HdmiCecSinkImplementation::processImageViewOn(const int logicalAddress)
+        void HdmiCecSinkImplementation::notifyImageViewOn(const int logicalAddress)
         {
             if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
@@ -1929,17 +1920,16 @@ namespace WPEFramework
             }
 
             if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                // Defer the entire handling to a worker thread (waits for DeepSleep-exit
-                // first), so this CEC callback is never blocked. RDKTV-40954.
-                LOGINFO("updateTextViewOn: device in DEEPSLEEP, deferring to worker pool, logicalAddress=%d", logicalAddress);
-                Core::IWorkerPool::Instance().Submit(TextViewOnJob::Create(_instance, logicalAddress));
+                // Defer just the notification until DEEPSLEEP clears; never block this callback.
+                LOGINFO("updateTextViewOn: device in DEEPSLEEP, deferring notify to worker pool, logicalAddress=%d", logicalAddress);
+                _instance->dispatchEvent(EV_NOTIFY_TEXT_VIEW_ON, std::make_tuple(logicalAddress, 0));
                 return;
             }
 
-            _instance->processTextViewOn(logicalAddress);
+            _instance->notifyTextViewOn(logicalAddress);
         }
 
-        void HdmiCecSinkImplementation::processTextViewOn(const int logicalAddress)
+        void HdmiCecSinkImplementation::notifyTextViewOn(const int logicalAddress)
         {
             if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
@@ -1954,17 +1944,10 @@ namespace WPEFramework
             }
         }
 
-        // Notifies IUI immediately if we're not (or no longer, after a prior bounded wait)
-        // racing PowerManager's internal DeepSleep-exit; otherwise hands off to
-        // onPowerModeChanged, which fires once PowerManager's state actually changes -
-        // never a second guess/poll from here. RDKTV-40954.
+        // Only called once DEEPSLEEP has been confirmed cleared, so notifying here is safe.
         void HdmiCecSinkImplementation::requestWakeupFromStandby(const int logicalAddress)
         {
-            if (devicePowerState.load() != WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                notifyWakeupFromStandby(logicalAddress);
-            } else {
-                pendingWakeupLogicalAddress.store(logicalAddress);
-            }
+            notifyWakeupFromStandby(logicalAddress);
         }
 
         void HdmiCecSinkImplementation::notifyWakeupFromStandby(const int logicalAddress) const
@@ -1976,30 +1959,52 @@ namespace WPEFramework
             }
         }
 
-        // Bounded wait (deadline-based, atomic reads only - no PowerManager COM-RPC call)
-        // for DEEPSLEEP to clear. Must only be called from a worker thread, never from the
-        // CEC receive callback. Logs once on entry and once on exit (never per poll, to
-        // avoid log flooding). RDKTV-40954.
-        void HdmiCecSinkImplementation::waitForDeepSleepExit()
+        // Re-checks DEEPSLEEP: still asleep re-arms via Schedule(), else calls notify*().
+        void HdmiCecSinkImplementation::handleDeferredCecNotify(Event ev, const int logicalAddress)
         {
-            constexpr auto kPollInterval = std::chrono::milliseconds(50);
-            constexpr auto kMaxWait      = std::chrono::milliseconds(1000);
-            const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
-
-            LOGINFO("waitForDeepSleepExit: device in DEEPSLEEP, deferring CEC wake handling for up to %lldms",
-                static_cast<long long>(kMaxWait.count()));
-
-            while (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP
-                   && std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(kPollInterval);
+            if (IsDeepSleepRetryCancelled()) {
+                UntrackPendingDeepSleepNotify(ev, logicalAddress);
+                return;
             }
 
             if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                LOGWARN("waitForDeepSleepExit: timed out after %lldms, device still in DEEPSLEEP",
-                    static_cast<long long>(kMaxWait.count()));
-            } else {
-                LOGINFO("waitForDeepSleepExit: device left DEEPSLEEP, resuming deferred CEC handling");
+                Core::ProxyType<Core::IDispatch> nextJob(DispatchJob::Create(this, ev, std::make_tuple(logicalAddress, 0)));
+                TrackPendingDeepSleepNotify(ev, logicalAddress, nextJob);
+                Core::IWorkerPool::Instance().Schedule(Core::Time::Now().Add(kDeepSleepRetryIntervalMs), nextJob);
+                return;
             }
+
+            UntrackPendingDeepSleepNotify(ev, logicalAddress);
+            switch (ev) {
+            case EV_NOTIFY_ACTIVE_SOURCE: notifyActiveSource(logicalAddress); break;
+            case EV_NOTIFY_IMAGE_VIEW_ON: notifyImageViewOn(logicalAddress); break;
+            case EV_NOTIFY_TEXT_VIEW_ON:  notifyTextViewOn(logicalAddress);  break;
+            default: break;
+            }
+        }
+
+        // Tracks/cancels pending DEEPSLEEP-retry jobs so none outlive this object.
+        void HdmiCecSinkImplementation::TrackPendingDeepSleepNotify(Event ev, const int logicalAddress, Core::ProxyType<Core::IDispatch> job)
+        {
+            std::lock_guard<std::mutex> lock(m_pendingDeepSleepJobsMutex);
+            m_pendingDeepSleepNotifyJobs[std::make_pair(static_cast<int>(ev), logicalAddress)] = job;
+        }
+
+        void HdmiCecSinkImplementation::UntrackPendingDeepSleepNotify(Event ev, const int logicalAddress)
+        {
+            std::lock_guard<std::mutex> lock(m_pendingDeepSleepJobsMutex);
+            m_pendingDeepSleepNotifyJobs.erase(std::make_pair(static_cast<int>(ev), logicalAddress));
+        }
+
+        void HdmiCecSinkImplementation::CancelPendingDeepSleepRetries()
+        {
+            m_deepSleepRetryCancelled.store(true);
+
+            std::lock_guard<std::mutex> lock(m_pendingDeepSleepJobsMutex);
+            for (auto& entry : m_pendingDeepSleepNotifyJobs) {
+                Core::IWorkerPool::Instance().Revoke(entry.second);
+            }
+            m_pendingDeepSleepNotifyJobs.clear();
         }
 
         void HdmiCecSinkImplementation::updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr)
@@ -2240,28 +2245,28 @@ namespace WPEFramework
                 return;
             }
 
+            // Device-list bookkeeping always runs synchronously, in message order.
+            if ( _instance->m_currentActiveSource != -1 )
+            {
+                _instance->deviceList[_instance->m_currentActiveSource].m_isActiveSource = false;
+            }
+
+            _instance->deviceList[logical_address].m_isActiveSource = true;
+            _instance->deviceList[logical_address].update(source.physicalAddress);
+            _instance->m_currentActiveSource = logical_address;
+
             if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                // Defer the entire handling to a worker thread (waits for DeepSleep-exit
-                // first), so this CEC callback is never blocked. RDKTV-40954.
-                LOGINFO("updateActiveSource: device in DEEPSLEEP, deferring to worker pool, logical_address=%d", logical_address);
-                Core::IWorkerPool::Instance().Submit(ActiveSourceJob::Create(_instance, logical_address, source));
+                // Defer just the notification until DEEPSLEEP clears; never block this callback.
+                LOGINFO("updateActiveSource: device in DEEPSLEEP, deferring notify to worker pool, logical_address=%d", logical_address);
+                _instance->dispatchEvent(EV_NOTIFY_ACTIVE_SOURCE, std::make_tuple(logical_address, 0));
                 return;
             }
 
-            _instance->processActiveSource(logical_address, source);
+            _instance->notifyActiveSource(logical_address);
            }
 
-           void HdmiCecSinkImplementation::processActiveSource(const int logical_address, const ActiveSource &source)
+           void HdmiCecSinkImplementation::notifyActiveSource(const int logical_address)
            {
-                if ( _instance->m_currentActiveSource != -1 )
-                {
-                    _instance->deviceList[_instance->m_currentActiveSource].m_isActiveSource = false;
-                }
-
-                _instance->deviceList[logical_address].m_isActiveSource = true;
-                _instance->deviceList[logical_address].update(source.physicalAddress);
-                _instance->m_currentActiveSource = logical_address;
-
                 if (_instance->deviceList[logical_address].m_isDevicePresent &&
                                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
                 {
@@ -3130,6 +3135,10 @@ namespace WPEFramework
             std::lock_guard<std::mutex> lock(m_enableMutex);
         JsonObject params;
             LOGINFO("Entered CECEnable");
+
+            // Allow DEEPSLEEP CEC-wake retries again after a prior disable cancelled them.
+            m_deepSleepRetryCancelled.store(false);
+
             if (cecEnableStatus)
             {
                 LOGWARN("CEC Already Enabled");
@@ -3199,6 +3208,10 @@ namespace WPEFramework
             std::lock_guard<std::mutex> lock(m_enableMutex);
             JsonObject params;
             LOGINFO("Entered CECDisable ");
+
+            // Stop any DEEPSLEEP CEC-wake retry chains so none outlive this object.
+            CancelPendingDeepSleepRetries();
+
             if(!cecEnableStatus)
             {
                 LOGWARN("CEC Already Disabled ");

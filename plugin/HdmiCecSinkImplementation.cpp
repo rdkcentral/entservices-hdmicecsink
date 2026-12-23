@@ -776,6 +776,7 @@ namespace WPEFramework
                 if (Core::ERROR_NONE == res) {
                     powerState = (pwrStateCur == WPEFramework::Exchange::IPowerManager::POWER_STATE_ON) ? DEVICE_POWER_STATE_ON : DEVICE_POWER_STATE_OFF;
                     LOGINFO("Current state is PowerManagerPlugin: (%d) powerState :%d \n", pwrStateCur, powerState);
+					devicePowerState.store(pwrStateCur);
                 }
             }
 

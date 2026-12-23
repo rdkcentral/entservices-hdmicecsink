@@ -888,9 +888,11 @@ namespace WPEFramework
             InitializeAfterDSReady();
         }
        else if (ev == EV_NOTIFY_ACTIVE_SOURCE || ev == EV_NOTIFY_IMAGE_VIEW_ON || ev == EV_NOTIFY_TEXT_VIEW_ON) {
-           // Deferred CEC-wake notification, submitted while DEEPSLEEP.
+           // Deferred CEC-wake notification, submitted while DEEPSLEEP. One log per call -
+           // bounded by CEC message rate, not a flooding risk.
            auto t = boost::get<std::tuple<int, int>>(params);
            const int logicalAddress = std::get<0>(t);
+           LOGINFO("Dispatch: running deferred CEC-wake notify, event=%d, logicalAddress=%d", static_cast<int>(ev), logicalAddress);
            switch (ev) {
            case EV_NOTIFY_ACTIVE_SOURCE: HdmiCecSinkImplementation::_instance->notifyActiveSource(logicalAddress); break;
            case EV_NOTIFY_IMAGE_VIEW_ON: HdmiCecSinkImplementation::_instance->notifyImageViewOn(logicalAddress); break;
@@ -1958,9 +1960,24 @@ namespace WPEFramework
             constexpr auto kMaxWait = std::chrono::milliseconds(1500);
             const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
 
+            const bool wasDeepSleep = (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP);
+            if (wasDeepSleep) {
+                // Single entry/exit log around the poll - never per-iteration - to avoid log flooding.
+                LOGINFO("notifyWakeupFromStandby: still DEEPSLEEP, polling up to %lldms before notifying, logicalAddress=%d",
+                    static_cast<long long>(kMaxWait.count()), logicalAddress);
+            }
+
             while (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP
                    && std::chrono::steady_clock::now() < deadline) {
                 std::this_thread::sleep_for(kPollInterval);
+            }
+
+            if (wasDeepSleep) {
+                if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
+                    LOGWARN("notifyWakeupFromStandby: timed out still in DEEPSLEEP, notifying anyway, logicalAddress=%d", logicalAddress);
+                } else {
+                    LOGINFO("notifyWakeupFromStandby: DEEPSLEEP cleared, notifying logicalAddress=%d", logicalAddress);
+                }
             }
 
             std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());

@@ -36,6 +36,8 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <map>
+#include <utility>
 
 #include "UtilsLogging.h"
 #include <interfaces/IPowerManager.h>
@@ -539,15 +541,24 @@ private:
 			std::string mapToIso639_2(const string& lang_BCP47);
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
+            // State update always runs synchronously; only the notify is deferred on DEEPSLEEP.
             void updateActiveSource(const int logical_address, const ActiveSource &source );
-            void processActiveSource(const int logical_address, const ActiveSource &source);
+            void notifyActiveSource(const int logical_address);
             void updateTextViewOn(const int logicalAddress);
-            void processTextViewOn(const int logicalAddress);
+            void notifyImageViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
-            void processImageViewOn(const int logicalAddress);
+            void notifyTextViewOn(const int logicalAddress);
             void requestWakeupFromStandby(const int logicalAddress);
             void notifyWakeupFromStandby(const int logicalAddress) const;
-            void waitForDeepSleepExit();
+
+            // Deferred notify retry: re-arms via Schedule() while DEEPSLEEP, else notifies.
+            // Track/Untrack/Cancel let CECDisable() revoke any still-pending retries.
+            static constexpr uint32_t kDeepSleepRetryIntervalMs = 50;
+            void handleDeferredCecNotify(Event ev, const int logicalAddress);
+            bool IsDeepSleepRetryCancelled() const { return m_deepSleepRetryCancelled.load(); }
+            void TrackPendingDeepSleepNotify(Event ev, const int logicalAddress, Core::ProxyType<Core::IDispatch> job);
+            void UntrackPendingDeepSleepNotify(Event ev, const int logicalAddress);
+            void CancelPendingDeepSleepRetries();
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -600,6 +611,10 @@ private:
             enum Event { 
                 EV_HDMI_HOTPLUG,
                 EV_DS_ACTIVATED_INIT,
+                // Deferred CEC-wake notifications, dispatched only while DEEPSLEEP.
+                EV_NOTIFY_ACTIVE_SOURCE,
+                EV_NOTIFY_IMAGE_VIEW_ON,
+                EV_NOTIFY_TEXT_VIEW_ON,
             };
 
             class EXTERNAL DispatchJob : public Core::IDispatch {
@@ -620,67 +635,6 @@ private:
                 HdmiCecSinkImplementation* _impl;
                 Event _event;
                 const ParamsType _params;
-            };
-
-            // Defer the entire CEC wake handler to a worker thread when started in DEEPSLEEP:
-            // Dispatch() waits (bounded) for DeepSleep-exit, then runs the normal handling, so
-            // the CEC receive callback itself is never blocked. RDKTV-40954.
-            class EXTERNAL ImageViewOnJob : public Core::IDispatch {
-            protected:
-                ImageViewOnJob(HdmiCecSinkImplementation* impl, int logicalAddress)
-                    : _impl(impl), _logicalAddress(logicalAddress)
-                { if (_impl != nullptr) _impl->AddRef(); }
-            public:
-                ImageViewOnJob() = delete;
-                ImageViewOnJob(const ImageViewOnJob&) = delete;
-                ImageViewOnJob& operator=(const ImageViewOnJob&) = delete;
-                ~ImageViewOnJob() { if (_impl != nullptr) _impl->Release(); }
-                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress) {
-                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<ImageViewOnJob>::Create(impl, logicalAddress));
-                }
-                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processImageViewOn(_logicalAddress); }
-            private:
-                HdmiCecSinkImplementation* _impl;
-                int _logicalAddress;
-            };
-
-            class EXTERNAL TextViewOnJob : public Core::IDispatch {
-            protected:
-                TextViewOnJob(HdmiCecSinkImplementation* impl, int logicalAddress)
-                    : _impl(impl), _logicalAddress(logicalAddress)
-                { if (_impl != nullptr) _impl->AddRef(); }
-            public:
-                TextViewOnJob() = delete;
-                TextViewOnJob(const TextViewOnJob&) = delete;
-                TextViewOnJob& operator=(const TextViewOnJob&) = delete;
-                ~TextViewOnJob() { if (_impl != nullptr) _impl->Release(); }
-                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress) {
-                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<TextViewOnJob>::Create(impl, logicalAddress));
-                }
-                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processTextViewOn(_logicalAddress); }
-            private:
-                HdmiCecSinkImplementation* _impl;
-                int _logicalAddress;
-            };
-
-            class EXTERNAL ActiveSourceJob : public Core::IDispatch {
-            protected:
-                ActiveSourceJob(HdmiCecSinkImplementation* impl, int logicalAddress, const ActiveSource& source)
-                    : _impl(impl), _logicalAddress(logicalAddress), _source(source)
-                { if (_impl != nullptr) _impl->AddRef(); }
-            public:
-                ActiveSourceJob() = delete;
-                ActiveSourceJob(const ActiveSourceJob&) = delete;
-                ActiveSourceJob& operator=(const ActiveSourceJob&) = delete;
-                ~ActiveSourceJob() { if (_impl != nullptr) _impl->Release(); }
-                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, int logicalAddress, const ActiveSource& source) {
-                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<ActiveSourceJob>::Create(impl, logicalAddress, source));
-                }
-                void Dispatch() override { _impl->waitForDeepSleepExit(); _impl->processActiveSource(_logicalAddress, _source); }
-            private:
-                HdmiCecSinkImplementation* _impl;
-                int _logicalAddress;
-                ActiveSource _source;
             };
 
         private:
@@ -778,6 +732,11 @@ private:
         std::queue<SendKeyInfo> m_SendKeyQueue;
         std::condition_variable m_sendKeyCV;
         std::condition_variable m_ThreadExitCV;
+
+        /* Pending DEEPSLEEP notify-retry jobs, keyed by (event, logicalAddress). */
+        std::atomic<bool> m_deepSleepRetryCancelled{false};
+        std::mutex m_pendingDeepSleepJobsMutex;
+        std::map<std::pair<int, int>, Core::ProxyType<Core::IDispatch>> m_pendingDeepSleepNotifyJobs;
 
             /* DALS - Latency Values */
         uint8_t m_video_latency;

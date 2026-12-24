@@ -693,6 +693,14 @@ private:
         void InitializePowerManager(PluginHost::IShell *service);
         //End methods
         std::string logicalAddressDeviceType;
+        struct DeferredWakeNotification {
+            Event event;
+            int logicalAddress;
+        };
+        std::mutex _deferredWakeNotificationMutex;
+        std::vector<DeferredWakeNotification> _deferredWakeNotifications;
+        void dispatchDeferredWakeNotification(Event event, const int logicalAddress);
+        void dispatchPendingWakeNotifications(const PowerState& newState);
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
         bool cecEnableStatus;

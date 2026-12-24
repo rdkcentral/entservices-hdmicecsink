@@ -44,6 +44,7 @@
 #include "PowerManagerInterface.h"
 #include <interfaces/IHdmiCecSink.h>
 #include "host.hpp"
+#include <boost/variant.hpp>
 
 using namespace WPEFramework;
 using PowerState = WPEFramework::Exchange::IPowerManager::PowerState;
@@ -534,9 +535,16 @@ private:
 			std::string mapToIso639_2(const string& lang_BCP47);
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
+            // State update always runs synchronously; only the notify is deferred on DEEPSLEEP.
             void updateActiveSource(const int logical_address, const ActiveSource &source );
+            void notifyActiveSource(const int logical_address);
             void updateTextViewOn(const int logicalAddress);
+            void notifyTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
+            void notifyImageViewOn(const int logicalAddress);
+            // Polls (bounded) for DEEPSLEEP to clear before notifying, so the wake isn't
+            // signalled while PowerManager's own exit sequence may still be in flight.
+            void notifyWakeupFromStandby(const int logicalAddress) const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -585,6 +593,37 @@ private:
             BEGIN_INTERFACE_MAP(HdmiCecSinkImplementation)
                 INTERFACE_ENTRY(Exchange::IHdmiCecSink)
             END_INTERFACE_MAP
+
+            using ParamsType = boost::variant<std::tuple<int, int>>;
+            enum Event {
+                // Deferred CEC-wake notifications, dispatched only while DEEPSLEEP.
+                EV_NOTIFY_ACTIVE_SOURCE,
+                EV_NOTIFY_IMAGE_VIEW_ON,
+                EV_NOTIFY_TEXT_VIEW_ON,
+            };
+
+            void dispatchEvent(Event ev, ParamsType params);
+            void Dispatch(Event ev, const ParamsType params);
+
+            class EXTERNAL DispatchJob : public Core::IDispatch {
+            protected:
+                DispatchJob(HdmiCecSinkImplementation* impl, Event event, ParamsType params)
+                    : _impl(impl), _event(event), _params(std::move(params))
+                { if (_impl != nullptr) _impl->AddRef(); }
+            public:
+                DispatchJob() = delete;
+                DispatchJob(const DispatchJob&) = delete;
+                DispatchJob& operator=(const DispatchJob&) = delete;
+                ~DispatchJob() { if (_impl != nullptr) _impl->Release(); }
+                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, Event event, ParamsType params) {
+                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<DispatchJob>::Create(impl, event, std::move(params)));
+                }
+                void Dispatch() override { _impl->Dispatch(_event, _params); }
+            private:
+                HdmiCecSinkImplementation* _impl;
+                Event _event;
+                const ParamsType _params;
+            };
 
         private:
             class PowerManagerNotification : public Exchange::IPowerManager::IModeChangedNotification {
@@ -654,6 +693,14 @@ private:
         void InitializePowerManager(PluginHost::IShell *service);
         //End methods
         std::string logicalAddressDeviceType;
+        struct DeferredWakeNotification {
+            Event event;
+            int logicalAddress;
+        };
+        std::mutex _deferredWakeNotificationMutex;
+        std::vector<DeferredWakeNotification> _deferredWakeNotifications;
+        void dispatchDeferredWakeNotification(Event event, const int logicalAddress);
+        void dispatchPendingWakeNotifications(const PowerState& newState);
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
         bool cecEnableStatus;

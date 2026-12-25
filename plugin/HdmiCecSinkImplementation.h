@@ -539,9 +539,16 @@ private:
 			std::string mapToIso639_2(const string& lang_BCP47);
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
+            // State update always runs synchronously; only the notify is deferred on DEEPSLEEP.
             void updateActiveSource(const int logical_address, const ActiveSource &source );
+            void notifyActiveSource(const int logical_address);
             void updateTextViewOn(const int logicalAddress);
+            void notifyImageViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
+            void notifyTextViewOn(const int logicalAddress);
+            // Polls (bounded) for DEEPSLEEP to clear before notifying, so the wake isn't
+            // signalled while PowerManager's own exit sequence may still be in flight.
+            void notifyWakeupFromStandby(const int logicalAddress) const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -594,6 +601,10 @@ private:
             enum Event { 
                 EV_HDMI_HOTPLUG,
                 EV_DS_ACTIVATED_INIT,
+                // Deferred CEC-wake notifications, dispatched only while DEEPSLEEP.
+                EV_NOTIFY_ACTIVE_SOURCE,
+                EV_NOTIFY_IMAGE_VIEW_ON,
+                EV_NOTIFY_TEXT_VIEW_ON,
             };
 
             class EXTERNAL DispatchJob : public Core::IDispatch {

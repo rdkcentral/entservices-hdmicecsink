@@ -91,7 +91,7 @@ jobs:
         with:
           repository: rdkcentral/entservices-powermanager
           path: entservices-powermanager
-          ref: topic/RDKEMW-6755_testCaseFailureFixes
+          ref: Nairisnotavailable-patch-2
 
       - name: Checkout entservices-hdmicecsink
         if: ${{ inputs.caller_source == 'local' }}
@@ -354,7 +354,7 @@ jobs:
         with:
           repository: rdkcentral/entservices-helpers
           path: entservices-helpers
-          ref: develop
+          ref: Nairisnotavailable-patch-1
 
       - name: Build entservices-helpers
         run: >

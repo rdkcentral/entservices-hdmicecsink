@@ -42,7 +42,7 @@ namespace WPEFramework
             {},
             // Terminations
             {},
-            // Controls
+            //Controls
             {}
         );
     }

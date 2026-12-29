@@ -891,8 +891,6 @@ namespace WPEFramework
                 if(std::find(_hdmiCecSinkNotifications.begin(), _hdmiCecSinkNotifications.end(), notification) == _hdmiCecSinkNotifications.end())
                 {
                     _hdmiCecSinkNotifications.push_back(notification);
-                    _notificationRegistrations.emplace(
-                        notification, std::make_shared<NotificationRegistration>());
                     notification->AddRef();
                 }
                 else
@@ -910,17 +908,11 @@ namespace WPEFramework
             LOGINFO("Unregister");
             if(notification != nullptr){
                 bool removed = false;
-                std::shared_ptr<NotificationRegistration> registration;
                 _adminLock.Lock();
                 std::list<Exchange::IHdmiCecSink::INotification*>::iterator index = std::find(_hdmiCecSinkNotifications.begin(), _hdmiCecSinkNotifications.end(), notification);
                 if(index != _hdmiCecSinkNotifications.end())
                 {
                     _hdmiCecSinkNotifications.erase(index);
-                    auto registrationEntry = _notificationRegistrations.find(notification);
-                    if (registrationEntry != _notificationRegistrations.end()) {
-                        registration = registrationEntry->second;
-                        _notificationRegistrations.erase(registrationEntry);
-                    }
                     removed = true;
                 }
                 else
@@ -929,15 +921,6 @@ namespace WPEFramework
                 }
                 _adminLock.Unlock();
                 if (removed) {
-                    if (registration) {
-                        std::unique_lock<std::mutex> callbackLock(registration->mutex);
-                        const auto selfCallbacks = registration->callbacksByThread.find(std::this_thread::get_id());
-                        const std::size_t callbacksOnThisThread = selfCallbacks == registration->callbacksByThread.end()
-                            ? 0 : selfCallbacks->second;
-                        registration->condition.wait(callbackLock, [&registration, callbacksOnThisThread]() {
-                            return registration->activeCallbacks <= callbacksOnThisThread;
-                        });
-                    }
                     notification->Release();
                 }
             }
@@ -1030,8 +1013,7 @@ namespace WPEFramework
            return snapshot;
        }
 
-       std::shared_ptr<HdmiCecSinkImplementation::NotificationRegistration>
-       HdmiCecSinkImplementation::beginNotificationCallback(
+       bool HdmiCecSinkImplementation::beginNotificationCallback(
            Exchange::IHdmiCecSink::INotification* notification)
        {
            struct AdminLockGuard {
@@ -1050,37 +1032,10 @@ namespace WPEFramework
            AdminLockGuard lock(_adminLock);
            if (std::find(_hdmiCecSinkNotifications.begin(),
                _hdmiCecSinkNotifications.end(), notification) == _hdmiCecSinkNotifications.end()) {
-               return nullptr;
+               return false;
            }
 
-           const auto found = _notificationRegistrations.find(notification);
-           if (found == _notificationRegistrations.end()) {
-               return nullptr;
-           }
-
-           auto registration = found->second;
-           {
-               std::lock_guard<std::mutex> callbackLock(registration->mutex);
-               ++registration->activeCallbacks;
-               ++registration->callbacksByThread[std::this_thread::get_id()];
-           }
-           return registration;
-       }
-
-       void HdmiCecSinkImplementation::finishNotificationCallback(
-           const std::shared_ptr<NotificationRegistration>& registration)
-       {
-           {
-               std::lock_guard<std::mutex> lock(registration->mutex);
-               --registration->activeCallbacks;
-               auto threadCallbacks = registration->callbacksByThread.find(std::this_thread::get_id());
-               if (threadCallbacks != registration->callbacksByThread.end()) {
-                   if (--threadCallbacks->second == 0) {
-                       registration->callbacksByThread.erase(threadCallbacks);
-                   }
-               }
-           }
-           registration->condition.notify_all();
+           return true;
        }
 
        HdmiCecSinkImplementation::WakeEligibility HdmiCecSinkImplementation::getWakeEligibility(const int logicalAddress) const
@@ -2361,8 +2316,7 @@ namespace WPEFramework
                     subscriber = delivery.snapshot.subscribers[delivery.nextSubscriber];
                 }
 
-                auto registration = beginNotificationCallback(subscriber);
-                if (!registration) {
+                if (!beginNotificationCallback(subscriber)) {
                     std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
                     if (!isWakeRequestCurrentLocked(notification)) {
                         return false;
@@ -2370,15 +2324,6 @@ namespace WPEFramework
                     ++delivery.nextSubscriber;
                     continue;
                 }
-
-                struct NotificationCallbackGuard {
-                    HdmiCecSinkImplementation& owner;
-                    std::shared_ptr<NotificationRegistration> registration;
-                    ~NotificationCallbackGuard()
-                    {
-                        owner.finishNotificationCallback(registration);
-                    }
-                } callbackGuard{*this, registration};
 
                 {
                     std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);

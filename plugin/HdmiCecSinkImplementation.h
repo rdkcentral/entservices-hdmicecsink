@@ -37,6 +37,9 @@
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
+#include <utility>
+#include <vector>
+#include <cstddef>
 
 #include "UtilsLogging.h"
 #include <interfaces/IPowerManager.h>
@@ -44,7 +47,6 @@
 #include "PowerManagerInterface.h"
 #include <interfaces/IHdmiCecSink.h>
 #include "host.hpp"
-#include <boost/variant.hpp>
 
 using namespace WPEFramework;
 using PowerState = WPEFramework::Exchange::IPowerManager::PowerState;
@@ -535,16 +537,14 @@ private:
 			std::string mapToIso639_2(const string& lang_BCP47);
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
-            // State update always runs synchronously; only the notify is deferred on DEEPSLEEP.
+            // State update and frame notification run synchronously; only wake notification is deferred.
             void updateActiveSource(const int logical_address, const ActiveSource &source );
-            void notifyActiveSource(const int logical_address);
+            void notifyActiveSource(const int logical_address, const string& physicalAddress);
             void updateTextViewOn(const int logicalAddress);
             void notifyTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
             void notifyImageViewOn(const int logicalAddress);
-            // Polls (bounded) for DEEPSLEEP to clear before notifying, so the wake isn't
-            // signalled while PowerManager's own exit sequence may still be in flight.
-            void notifyWakeupFromStandby(const int logicalAddress) const;
+            void notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -593,37 +593,6 @@ private:
             BEGIN_INTERFACE_MAP(HdmiCecSinkImplementation)
                 INTERFACE_ENTRY(Exchange::IHdmiCecSink)
             END_INTERFACE_MAP
-
-            using ParamsType = boost::variant<std::tuple<int, int>>;
-            enum Event {
-                // Deferred CEC-wake notifications, dispatched only while DEEPSLEEP.
-                EV_NOTIFY_ACTIVE_SOURCE,
-                EV_NOTIFY_IMAGE_VIEW_ON,
-                EV_NOTIFY_TEXT_VIEW_ON,
-            };
-
-            void dispatchEvent(Event ev, ParamsType params);
-            void Dispatch(Event ev, const ParamsType params);
-
-            class EXTERNAL DispatchJob : public Core::IDispatch {
-            protected:
-                DispatchJob(HdmiCecSinkImplementation* impl, Event event, ParamsType params)
-                    : _impl(impl), _event(event), _params(std::move(params))
-                { if (_impl != nullptr) _impl->AddRef(); }
-            public:
-                DispatchJob() = delete;
-                DispatchJob(const DispatchJob&) = delete;
-                DispatchJob& operator=(const DispatchJob&) = delete;
-                ~DispatchJob() { if (_impl != nullptr) _impl->Release(); }
-                static Core::ProxyType<Core::IDispatch> Create(HdmiCecSinkImplementation* impl, Event event, ParamsType params) {
-                    return Core::ProxyType<Core::IDispatch>(Core::ProxyType<DispatchJob>::Create(impl, event, std::move(params)));
-                }
-                void Dispatch() override { _impl->Dispatch(_event, _params); }
-            private:
-                HdmiCecSinkImplementation* _impl;
-                Event _event;
-                const ParamsType _params;
-            };
 
         private:
             class PowerManagerNotification : public Exchange::IPowerManager::IModeChangedNotification {
@@ -694,13 +663,44 @@ private:
         //End methods
         std::string logicalAddressDeviceType;
         struct DeferredWakeNotification {
-            Event event;
             int logicalAddress;
+            uint64_t session;
+            std::chrono::steady_clock::time_point deadline;
+        };
+        struct WakeEligibility {
+            bool eligible;
+            uint64_t session;
         };
         std::mutex _deferredWakeNotificationMutex;
+        std::condition_variable _deferredWakeNotificationCV;
         std::vector<DeferredWakeNotification> _deferredWakeNotifications;
-        void dispatchDeferredWakeNotification(Event event, const int logicalAddress);
-        void dispatchPendingWakeNotifications(const PowerState& newState);
+        uint64_t _cecWakeSession{0};
+        bool _tvInStandby{false};
+        bool _wakeNotificationThreadExit{false};
+        std::thread _wakeNotificationThread;
+        WakeEligibility getWakeEligibility(const int logicalAddress) const;
+        void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
+        void processPendingWakeNotifications();
+        struct NotificationSnapshot {
+            std::vector<Exchange::IHdmiCecSink::INotification*> subscribers;
+            std::size_t retainedSubscribers{0};
+            NotificationSnapshot() = default;
+            NotificationSnapshot(const NotificationSnapshot&) = delete;
+            NotificationSnapshot& operator=(const NotificationSnapshot&) = delete;
+            NotificationSnapshot(NotificationSnapshot&& other) noexcept
+                : retainedSubscribers(other.retainedSubscribers)
+            {
+                subscribers.swap(other.subscribers);
+                other.retainedSubscribers = 0;
+            }
+            ~NotificationSnapshot()
+            {
+                for (std::size_t index = 0; index < retainedSubscribers; ++index) {
+                    subscribers[index]->Release();
+                }
+            }
+        };
+        NotificationSnapshot snapshotNotifications() const;
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
         bool cecEnableStatus;

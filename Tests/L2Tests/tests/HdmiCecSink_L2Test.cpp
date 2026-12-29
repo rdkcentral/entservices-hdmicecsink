@@ -1010,6 +1010,7 @@ uint32_t HdmiCecSink_L2Test::WaitForRequestStatus(uint32_t timeout_ms, HdmiCecSi
         }
     }
     signalled = m_event_signalled;
+    m_event_signalled &= ~expected_status;
     return signalled;
 }
 
@@ -1027,6 +1028,7 @@ uint32_t HdmiCecSink_L2Test_STANDBY::WaitForRequestStatus(uint32_t timeout_ms, H
         }
     }
     signalled = m_event_signalled;
+    m_event_signalled &= ~expected_status;
     return signalled;
 }
 
@@ -3786,7 +3788,7 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
         EVNT_TIMEOUT, _T("onWakeupFromStandby"),
         &AsyncHandlerMock_HdmiCecSink::onWakeupFromStandby, &async_handler));
     EXPECT_CALL(async_handler, onWakeupFromStandby(::testing::_))
-        .Times(3)
+        .Times(2)
         .WillRepeatedly(Invoke(this, &HdmiCecSink_L2Test_STANDBY::onWakeupFromStandby));
 
     auto engine = Core::ProxyType<RPC::InvokeServerType<1, 0, 4>>::Create();
@@ -3801,15 +3803,24 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     Exchange::IPowerManager* powerManager = controller->QueryInterface<Exchange::IPowerManager>();
     ASSERT_NE(nullptr, powerManager);
 
-    uint32_t clientId = 0;
-    ASSERT_EQ(Core::ERROR_NONE, powerManager->AddPowerModePreChangeClient("cec-wake-test", clientId));
     const auto setPowerState = [powerManager](const PowerState state) {
-        EXPECT_EQ(Core::ERROR_NONE, powerManager->SetPowerState(0, state, "cec-wake-test"));
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        PowerState currentState = PowerState::POWER_STATE_UNKNOWN;
-        PowerState previousState = PowerState::POWER_STATE_UNKNOWN;
-        EXPECT_EQ(Core::ERROR_NONE, powerManager->GetPowerState(currentState, previousState));
-        EXPECT_EQ(state, currentState);
+        if (powerManager->SetPowerState(0, state, "cec-wake-test") != Core::ERROR_NONE) {
+            return false;
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            PowerState currentState = PowerState::POWER_STATE_UNKNOWN;
+            PowerState previousState = PowerState::POWER_STATE_UNKNOWN;
+            if (powerManager->GetPowerState(currentState, previousState) != Core::ERROR_NONE) {
+                return false;
+            }
+            if (currentState == state) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
     };
     const auto injectFrame = [this](const uint8_t* bytes, const size_t size) {
         CECFrame frame(bytes, size);
@@ -3831,29 +3842,40 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     const uint8_t activeSource[] = { 0x4F, 0x82, 0x10, 0x00 };
     const uint8_t imageViewOn[] = { 0x40, 0x04 };
     const uint8_t textViewOn[] = { 0x40, 0x0D };
+    const auto cleanup = [&]() {
+        jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
+        powerManager->Release();
+        controller->Release();
+    };
+    const auto requirePowerState = [&](const PowerState state) {
+        if (setPowerState(state)) {
+            return true;
+        }
+        ADD_FAILURE() << "PowerManager did not confirm the requested state";
+        cleanup();
+        return false;
+    };
 
-    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP)) return;
     injectFrame(activeSource, sizeof(activeSource));
     expectNoWakeBeforeExit();
-    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP)) return;
     verifyWakeAfterExit();
 
-    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP)) return;
     injectFrame(imageViewOn, sizeof(imageViewOn));
     expectNoWakeBeforeExit();
-    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP)) return;
     verifyWakeAfterExit();
 
-    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP)) return;
     injectFrame(textViewOn, sizeof(textViewOn));
     const uint32_t timedOutSignalled = WaitForRequestStatus(1700, ON_WAKEUP_FROM_STANDBY);
     EXPECT_FALSE(timedOutSignalled & ON_WAKEUP_FROM_STANDBY);
-    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
-    verifyWakeAfterExit();
+    if (!requirePowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP)) return;
+    expectNoWakeBeforeExit();
 
-    jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
-    powerManager->Release();
-    controller->Release();
+    cleanup();
 }
 
 TEST_F(HdmiCecSink_L2Test, ActiveSourceFrameBroadcastIgnoreTest)

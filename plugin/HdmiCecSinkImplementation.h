@@ -36,6 +36,8 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <memory>
+#include <atomic>
 #include <chrono>
 #include <utility>
 #include <vector>
@@ -661,44 +663,6 @@ private:
         void InitializePowerManager(PluginHost::IShell *service);
         //End methods
         std::string logicalAddressDeviceType;
-        struct DeferredWakeNotification {
-            int logicalAddress;
-            uint64_t session;
-            std::chrono::steady_clock::time_point deadline;
-        };
-        struct WakeEligibility {
-            bool eligible;
-            uint64_t session;
-        };
-        mutable std::mutex _deferredWakeNotificationMutex;
-        std::condition_variable _deferredWakeNotificationCV;
-        std::vector<DeferredWakeNotification> _deferredWakeNotifications;
-        uint64_t _cecWakeSession{0};
-        uint64_t _wakeNotificationSequence{0};
-        std::size_t _wakeDispatchesInFlight{0};
-        bool _tvInStandby{false};
-        bool _cecShuttingDown{false};
-        bool _wakeNotificationThreadExit{false};
-        std::thread _wakeNotificationThread;
-        WakeEligibility getWakeEligibility(const int logicalAddress) const;
-        void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
-        void processPendingWakeNotifications();
-        bool isLiveWakeReady() const;
-        bool beginWakeDispatch(const uint64_t session);
-        void endWakeDispatch();
-        bool notifyWakeupFromStandby(const int logicalAddress, const uint64_t session,
-            const std::chrono::steady_clock::time_point deadline);
-        struct WakeDispatchGuard {
-            explicit WakeDispatchGuard(HdmiCecSinkImplementation& owner)
-                : implementation(owner)
-            {
-            }
-            ~WakeDispatchGuard()
-            {
-                implementation.endWakeDispatch();
-            }
-            HdmiCecSinkImplementation& implementation;
-        };
         struct NotificationSnapshot {
             std::vector<Exchange::IHdmiCecSink::INotification*> subscribers;
             std::size_t retainedSubscribers{0};
@@ -718,10 +682,54 @@ private:
                 }
             }
         };
+        struct WakeDelivery {
+            explicit WakeDelivery(NotificationSnapshot&& notificationSnapshot)
+                : snapshot(std::move(notificationSnapshot))
+            {
+            }
+            NotificationSnapshot snapshot;
+            std::size_t nextSubscriber{0};
+            bool started{false};
+        };
+        struct DeferredWakeNotification {
+            int logicalAddress;
+            uint64_t session;
+            uint64_t generation;
+            std::chrono::steady_clock::time_point deadline;
+            std::shared_ptr<WakeDelivery> delivery;
+        };
+        struct WakeEligibility {
+            bool eligible;
+            uint64_t session;
+        };
+        mutable std::mutex _deferredWakeNotificationMutex;
+        std::condition_variable _deferredWakeNotificationCV;
+        std::vector<DeferredWakeNotification> _deferredWakeNotifications;
+        uint64_t _cecWakeSession{0};
+        uint64_t _wakeNotificationSequence{0};
+        uint64_t _powerModeNotificationSequence{0};
+        Exchange::IPowerManager::PowerState _confirmedWakePowerState{
+            Exchange::IPowerManager::POWER_STATE_UNKNOWN};
+        bool _tvInStandby{false};
+        bool _cecShuttingDown{false};
+        bool _wakeNotificationThreadExit{false};
+        std::thread _wakeNotificationThread;
+        std::mutex _wakeDispatchMutex;
+        std::condition_variable _wakeDispatchCondition;
+        std::size_t _activeWakeDispatches{0};
+        WakeEligibility getWakeEligibility(const int logicalAddress) const;
+        void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
+        void invalidateWakeSession();
+        void waitForWakeDispatch();
+        void finishWakeDispatch();
+        void processPendingWakeNotifications();
+        bool canDispatchWakeLocked(const DeferredWakeNotification& notification) const;
+        bool canDispatchWake(const DeferredWakeNotification& notification) const;
+        bool notifyWakeupFromStandby(const DeferredWakeNotification& notification);
         NotificationSnapshot snapshotNotifications() const;
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
-        bool cecEnableStatus;
+        std::atomic<bool> cecEnableStatus;
         bool hdmiCecAudioDeviceConnected;
         bool m_isHdmiInConnected;
         int  m_numofHdmiInput;

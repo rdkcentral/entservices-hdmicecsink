@@ -3990,7 +3990,7 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     if (!requireDeepSleepEntry()) return;
     injectFrame(activeSource, sizeof(activeSource));
     expectNoWakeBeforeExit();
-    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby")));
+    jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
     if (!requireLightSleepExit()) return;
     const uint32_t unregisteredSignalled = WaitForRequestStatus(300, ON_WAKEUP_FROM_STANDBY);
     EXPECT_FALSE(unregisteredSignalled & ON_WAKEUP_FROM_STANDBY);

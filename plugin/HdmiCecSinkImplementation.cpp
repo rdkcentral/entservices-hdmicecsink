@@ -1105,7 +1105,8 @@ namespace WPEFramework
        {
            if (_wakeNotificationThreadExit || _cecShuttingDown || !cecEnableStatus ||
                notification.session != _cecWakeSession ||
-               notification.deadline <= std::chrono::steady_clock::now()) {
+               (!notification.delivery->started &&
+                   notification.deadline <= std::chrono::steady_clock::now())) {
                return false;
            }
 
@@ -1176,7 +1177,9 @@ namespace WPEFramework
                const auto shouldRetire = [this, now](const DeferredWakeNotification& pending) {
                    const bool invalidSession = pending.session != _cecWakeSession ||
                        _cecShuttingDown || !cecEnableStatus;
-                   return invalidSession || pending.deadline <= now;
+                   const bool expiredBeforeDispatch =
+                       !pending.delivery->started && pending.deadline <= now;
+                   return invalidSession || expiredBeforeDispatch;
                };
                for (const auto& pending : _deferredWakeNotifications) {
                    if (shouldRetire(pending)) {

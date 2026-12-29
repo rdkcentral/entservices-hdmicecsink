@@ -3776,6 +3776,86 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, InjectWakeupFromStandbyFrameAndVerifyEvent)
     jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
 }
 
+TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateExit)
+{
+    JSONRPC::LinkType<Core::JSON::IElement> jsonrpc(HDMICECSINK_CALLSIGN, HDMICECSINK_L2TEST_CALLSIGN);
+    StrictMock<AsyncHandlerMock_HdmiCecSink> async_handler;
+    ASSERT_FALSE(listeners.empty()) << "No FrameListener was captured.";
+
+    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Subscribe<JsonObject>(
+        EVNT_TIMEOUT, _T("onWakeupFromStandby"),
+        &AsyncHandlerMock_HdmiCecSink::onWakeupFromStandby, &async_handler));
+    EXPECT_CALL(async_handler, onWakeupFromStandby(::testing::_))
+        .Times(3)
+        .WillRepeatedly(Invoke(this, &HdmiCecSink_L2Test_STANDBY::onWakeupFromStandby));
+
+    auto engine = Core::ProxyType<RPC::InvokeServerType<1, 0, 4>>::Create();
+    auto client = Core::ProxyType<RPC::CommunicatorClient>::Create(
+        Core::NodeId("/tmp/communicator"), Core::ProxyType<Core::IIPCServer>(engine));
+#if ((THUNDER_VERSION == 2) || ((THUNDER_VERSION == 4) && (THUNDER_VERSION_MINOR == 2)))
+    engine->Announcements(client->Announcement());
+#endif
+    ASSERT_TRUE(client.IsValid());
+    PluginHost::IShell* controller = client->Open<PluginHost::IShell>(_T("org.rdk.PowerManager"), ~0, 3000);
+    ASSERT_NE(nullptr, controller);
+    Exchange::IPowerManager* powerManager = controller->QueryInterface<Exchange::IPowerManager>();
+    ASSERT_NE(nullptr, powerManager);
+
+    uint32_t clientId = 0;
+    ASSERT_EQ(Core::ERROR_NONE, powerManager->AddPowerModePreChangeClient("cec-wake-test", clientId));
+    const auto setPowerState = [powerManager](const PowerState state) {
+        EXPECT_EQ(Core::ERROR_NONE, powerManager->SetPowerState(0, state, "cec-wake-test"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        PowerState currentState = PowerState::POWER_STATE_UNKNOWN;
+        PowerState previousState = PowerState::POWER_STATE_UNKNOWN;
+        EXPECT_EQ(Core::ERROR_NONE, powerManager->GetPowerState(currentState, previousState));
+        EXPECT_EQ(state, currentState);
+    };
+    const auto injectFrame = [this](const uint8_t* bytes, const size_t size) {
+        CECFrame frame(bytes, size);
+        for (auto* listener : listeners) {
+            if (listener) {
+                listener->notify(frame);
+            }
+        }
+    };
+    const auto expectNoWakeBeforeExit = [this]() {
+        const uint32_t signalled = WaitForRequestStatus(250, ON_WAKEUP_FROM_STANDBY);
+        EXPECT_FALSE(signalled & ON_WAKEUP_FROM_STANDBY);
+    };
+    const auto verifyWakeAfterExit = [this]() {
+        const uint32_t signalled = WaitForRequestStatus(EVNT_TIMEOUT, ON_WAKEUP_FROM_STANDBY);
+        EXPECT_TRUE(signalled & ON_WAKEUP_FROM_STANDBY);
+    };
+
+    const uint8_t activeSource[] = { 0x4F, 0x82, 0x10, 0x00 };
+    const uint8_t imageViewOn[] = { 0x40, 0x04 };
+    const uint8_t textViewOn[] = { 0x40, 0x0D };
+
+    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    injectFrame(activeSource, sizeof(activeSource));
+    expectNoWakeBeforeExit();
+    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    verifyWakeAfterExit();
+
+    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    injectFrame(imageViewOn, sizeof(imageViewOn));
+    expectNoWakeBeforeExit();
+    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    verifyWakeAfterExit();
+
+    setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP);
+    injectFrame(textViewOn, sizeof(textViewOn));
+    const uint32_t timedOutSignalled = WaitForRequestStatus(1700, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_FALSE(timedOutSignalled & ON_WAKEUP_FROM_STANDBY);
+    setPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    verifyWakeAfterExit();
+
+    jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
+    powerManager->Release();
+    controller->Release();
+}
+
 TEST_F(HdmiCecSink_L2Test, ActiveSourceFrameBroadcastIgnoreTest)
 {
     uint8_t buffer[] = { 0x40, 0x82, 0x10, 0x00 }; // Active Source from device 4 to broadcast

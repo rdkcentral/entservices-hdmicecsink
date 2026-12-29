@@ -544,7 +544,7 @@ private:
             void notifyTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
             void notifyImageViewOn(const int logicalAddress);
-            void notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const;
+            bool notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -671,16 +671,19 @@ private:
             bool eligible;
             uint64_t session;
         };
-        std::mutex _deferredWakeNotificationMutex;
+        mutable std::mutex _deferredWakeNotificationMutex;
         std::condition_variable _deferredWakeNotificationCV;
         std::vector<DeferredWakeNotification> _deferredWakeNotifications;
         uint64_t _cecWakeSession{0};
+        uint64_t _wakeNotificationSequence{0};
         bool _tvInStandby{false};
+        bool _cecShuttingDown{false};
         bool _wakeNotificationThreadExit{false};
         std::thread _wakeNotificationThread;
         WakeEligibility getWakeEligibility(const int logicalAddress) const;
         void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
         void processPendingWakeNotifications();
+        bool isLiveWakeReady() const;
         struct NotificationSnapshot {
             std::vector<Exchange::IHdmiCecSink::INotification*> subscribers;
             std::size_t retainedSubscribers{0};

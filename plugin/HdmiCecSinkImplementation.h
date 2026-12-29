@@ -544,7 +544,6 @@ private:
             void notifyTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
             void notifyImageViewOn(const int logicalAddress);
-            bool notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const;
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -676,6 +675,7 @@ private:
         std::vector<DeferredWakeNotification> _deferredWakeNotifications;
         uint64_t _cecWakeSession{0};
         uint64_t _wakeNotificationSequence{0};
+        std::size_t _wakeDispatchesInFlight{0};
         bool _tvInStandby{false};
         bool _cecShuttingDown{false};
         bool _wakeNotificationThreadExit{false};
@@ -684,6 +684,21 @@ private:
         void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
         void processPendingWakeNotifications();
         bool isLiveWakeReady() const;
+        bool beginWakeDispatch(const uint64_t session);
+        void endWakeDispatch();
+        bool notifyWakeupFromStandby(const int logicalAddress, const uint64_t session,
+            const std::chrono::steady_clock::time_point deadline);
+        struct WakeDispatchGuard {
+            explicit WakeDispatchGuard(HdmiCecSinkImplementation& owner)
+                : implementation(owner)
+            {
+            }
+            ~WakeDispatchGuard()
+            {
+                implementation.endWakeDispatch();
+            }
+            HdmiCecSinkImplementation& implementation;
+        };
         struct NotificationSnapshot {
             std::vector<Exchange::IHdmiCecSink::INotification*> subscribers;
             std::size_t retainedSubscribers{0};
@@ -719,6 +734,7 @@ private:
         uint32_t m_sleepTime;
         std::mutex m_pollExitMutex;
         std::mutex m_enableMutex;
+        std::recursive_mutex _connectionMutex;
         /* Send Key event related */
         bool m_sendKeyEventThreadExit;
         bool m_sendKeyEventThreadRun;

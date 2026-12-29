@@ -3975,7 +3975,9 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     injectFrame(textViewOn, sizeof(textViewOn));
     expectNoWakeBeforeExit();
     if (!requireLightSleepExit()) return;
-    verifyWakeAfterExit();
+    const uint32_t textViewWake = WaitForRequestStatus(EVNT_TIMEOUT, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_TRUE(textViewWake & ON_WAKEUP_FROM_STANDBY)
+        << "Text View On received before the deadline should wake after Deep Sleep exits.";
 
     if (!requireDeepSleepEntry()) return;
     injectFrame(textViewOn, sizeof(textViewOn));

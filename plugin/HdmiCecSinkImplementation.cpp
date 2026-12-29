@@ -1105,8 +1105,7 @@ namespace WPEFramework
        {
            if (_wakeNotificationThreadExit || _cecShuttingDown || !cecEnableStatus ||
                notification.session != _cecWakeSession ||
-               (!notification.delivery->started &&
-                   notification.deadline <= std::chrono::steady_clock::now())) {
+               notification.deadline <= std::chrono::steady_clock::now()) {
                return false;
            }
 
@@ -1150,13 +1149,14 @@ namespace WPEFramework
            }
 
            std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
-           if (observedNotificationSequence == _powerModeNotificationSequence) {
-               _confirmedWakePowerState = currentState;
-               _tvInStandby = currentState != PowerState::POWER_STATE_ON;
-               powerState.store(currentState == PowerState::POWER_STATE_ON
-                   ? DEVICE_POWER_STATE_ON : DEVICE_POWER_STATE_OFF);
-               devicePowerState.store(currentState);
+           if (observedNotificationSequence != _powerModeNotificationSequence) {
+               return false;
            }
+           _confirmedWakePowerState = currentState;
+           _tvInStandby = currentState != PowerState::POWER_STATE_ON;
+           powerState.store(currentState == PowerState::POWER_STATE_ON
+               ? DEVICE_POWER_STATE_ON : DEVICE_POWER_STATE_OFF);
+           devicePowerState.store(currentState);
            return canDispatchWakeLocked(notification);
        }
 
@@ -1176,12 +1176,7 @@ namespace WPEFramework
                const auto shouldRetire = [this, now](const DeferredWakeNotification& pending) {
                    const bool invalidSession = pending.session != _cecWakeSession ||
                        _cecShuttingDown || !cecEnableStatus;
-                   const bool powerStateBlocksWake =
-                       _confirmedWakePowerState == PowerState::POWER_STATE_UNKNOWN ||
-                       _confirmedWakePowerState == PowerState::POWER_STATE_STANDBY_DEEP_SLEEP;
-                   const bool expired = pending.deadline <= now &&
-                       (!pending.delivery->started || powerStateBlocksWake);
-                   return invalidSession || expired;
+                   return invalidSession || pending.deadline <= now;
                };
                for (const auto& pending : _deferredWakeNotifications) {
                    if (shouldRetire(pending)) {
@@ -3190,10 +3185,7 @@ namespace WPEFramework
                 case POLL_THREAD_STATE_POLL :
                 {
                     //LOGINFO("POLL_THREAD_STATE_POLL");
-                    {
-                        std::lock_guard<std::mutex> wakeLock(_instance->_deferredWakeNotificationMutex);
-                        _instance->allocateLogicalAddress(DeviceType::TV);
-                    }
+                    _instance->allocateLogicalAddress(DeviceType::TV);
                     if ( _instance->m_logicalAddressAllocated != LogicalAddress::UNREGISTERED)
                     {
                         try{
@@ -3432,16 +3424,14 @@ namespace WPEFramework
                 addr = LogicalAddress::SPECIFIC_USE;
             }
 
-            if ( gotLogicalAddress )
+            const int allocatedAddress = gotLogicalAddress
+                ? addr : LogicalAddress::UNREGISTERED;
             {
-                m_logicalAddressAllocated = addr;
-            }
-            else
-            {
-                m_logicalAddressAllocated = LogicalAddress::UNREGISTERED;
+                std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
+                m_logicalAddressAllocated = allocatedAddress;
             }
 
-            LOGWARN("Logical Address for TV 0x%x \r\n",m_logicalAddressAllocated);
+            LOGWARN("Logical Address for TV 0x%x \r\n", allocatedAddress);
         }
 
         void HdmiCecSinkImplementation::allocateLogicalAddress(int deviceType)
@@ -3494,10 +3484,7 @@ namespace WPEFramework
             {
                 std::lock_guard<std::recursive_mutex> connectionLock(_connectionMutex);
                 smConnection = connection;
-                {
-                    std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
-                    allocateLogicalAddress(DeviceType::TV);
-                }
+                allocateLogicalAddress(DeviceType::TV);
                 LOGINFO("logical address allocalted: %x  \n",m_logicalAddressAllocated);
                 if (m_logicalAddressAllocated != LogicalAddress::UNREGISTERED)
                 {

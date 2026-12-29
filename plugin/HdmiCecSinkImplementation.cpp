@@ -891,6 +891,8 @@ namespace WPEFramework
                 if(std::find(_hdmiCecSinkNotifications.begin(), _hdmiCecSinkNotifications.end(), notification) == _hdmiCecSinkNotifications.end())
                 {
                     _hdmiCecSinkNotifications.push_back(notification);
+                    _notificationRegistrations.emplace(
+                        notification, std::make_shared<NotificationRegistration>());
                     notification->AddRef();
                 }
                 else
@@ -908,11 +910,17 @@ namespace WPEFramework
             LOGINFO("Unregister");
             if(notification != nullptr){
                 bool removed = false;
+                std::shared_ptr<NotificationRegistration> registration;
                 _adminLock.Lock();
                 std::list<Exchange::IHdmiCecSink::INotification*>::iterator index = std::find(_hdmiCecSinkNotifications.begin(), _hdmiCecSinkNotifications.end(), notification);
                 if(index != _hdmiCecSinkNotifications.end())
                 {
                     _hdmiCecSinkNotifications.erase(index);
+                    auto registrationEntry = _notificationRegistrations.find(notification);
+                    if (registrationEntry != _notificationRegistrations.end()) {
+                        registration = registrationEntry->second;
+                        _notificationRegistrations.erase(registrationEntry);
+                    }
                     removed = true;
                 }
                 else
@@ -921,6 +929,15 @@ namespace WPEFramework
                 }
                 _adminLock.Unlock();
                 if (removed) {
+                    if (registration) {
+                        std::unique_lock<std::mutex> callbackLock(registration->mutex);
+                        const auto selfCallbacks = registration->callbacksByThread.find(std::this_thread::get_id());
+                        const std::size_t callbacksOnThisThread = selfCallbacks == registration->callbacksByThread.end()
+                            ? 0 : selfCallbacks->second;
+                        registration->condition.wait(callbackLock, [&registration, callbacksOnThisThread]() {
+                            return registration->activeCallbacks <= callbacksOnThisThread;
+                        });
+                    }
                     notification->Release();
                 }
             }
@@ -1013,8 +1030,9 @@ namespace WPEFramework
            return snapshot;
        }
 
-       bool HdmiCecSinkImplementation::isNotificationRegistered(
-           Exchange::IHdmiCecSink::INotification* notification) const
+       std::shared_ptr<HdmiCecSinkImplementation::NotificationRegistration>
+       HdmiCecSinkImplementation::beginNotificationCallback(
+           Exchange::IHdmiCecSink::INotification* notification)
        {
            struct AdminLockGuard {
                explicit AdminLockGuard(Core::CriticalSection& adminLock)
@@ -1030,8 +1048,39 @@ namespace WPEFramework
            };
 
            AdminLockGuard lock(_adminLock);
-           return std::find(_hdmiCecSinkNotifications.begin(),
-               _hdmiCecSinkNotifications.end(), notification) != _hdmiCecSinkNotifications.end();
+           if (std::find(_hdmiCecSinkNotifications.begin(),
+               _hdmiCecSinkNotifications.end(), notification) == _hdmiCecSinkNotifications.end()) {
+               return nullptr;
+           }
+
+           const auto found = _notificationRegistrations.find(notification);
+           if (found == _notificationRegistrations.end()) {
+               return nullptr;
+           }
+
+           auto registration = found->second;
+           {
+               std::lock_guard<std::mutex> callbackLock(registration->mutex);
+               ++registration->activeCallbacks;
+               ++registration->callbacksByThread[std::this_thread::get_id()];
+           }
+           return registration;
+       }
+
+       void HdmiCecSinkImplementation::finishNotificationCallback(
+           const std::shared_ptr<NotificationRegistration>& registration)
+       {
+           {
+               std::lock_guard<std::mutex> lock(registration->mutex);
+               --registration->activeCallbacks;
+               auto threadCallbacks = registration->callbacksByThread.find(std::this_thread::get_id());
+               if (threadCallbacks != registration->callbacksByThread.end()) {
+                   if (--threadCallbacks->second == 0) {
+                       registration->callbacksByThread.erase(threadCallbacks);
+                   }
+               }
+           }
+           registration->condition.notify_all();
        }
 
        HdmiCecSinkImplementation::WakeEligibility HdmiCecSinkImplementation::getWakeEligibility(const int logicalAddress) const
@@ -1105,8 +1154,7 @@ namespace WPEFramework
        {
            if (_wakeNotificationThreadExit || _cecShuttingDown || !cecEnableStatus ||
                notification.session != _cecWakeSession ||
-               (!notification.delivery->started &&
-                   notification.deadline <= std::chrono::steady_clock::now())) {
+               notification.deadline <= std::chrono::steady_clock::now()) {
                return false;
            }
 
@@ -1177,9 +1225,7 @@ namespace WPEFramework
                const auto shouldRetire = [this, now](const DeferredWakeNotification& pending) {
                    const bool invalidSession = pending.session != _cecWakeSession ||
                        _cecShuttingDown || !cecEnableStatus;
-                   const bool expiredBeforeDispatch =
-                       !pending.delivery->started && pending.deadline <= now;
-                   return invalidSession || expiredBeforeDispatch;
+                   return invalidSession || pending.deadline <= now;
                };
                for (const auto& pending : _deferredWakeNotifications) {
                    if (shouldRetire(pending)) {
@@ -2315,7 +2361,8 @@ namespace WPEFramework
                     subscriber = delivery.snapshot.subscribers[delivery.nextSubscriber];
                 }
 
-                if (!isNotificationRegistered(subscriber)) {
+                auto registration = beginNotificationCallback(subscriber);
+                if (!registration) {
                     std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
                     if (!isWakeRequestCurrentLocked(notification)) {
                         return false;
@@ -2323,6 +2370,15 @@ namespace WPEFramework
                     ++delivery.nextSubscriber;
                     continue;
                 }
+
+                struct NotificationCallbackGuard {
+                    HdmiCecSinkImplementation& owner;
+                    std::shared_ptr<NotificationRegistration> registration;
+                    ~NotificationCallbackGuard()
+                    {
+                        owner.finishNotificationCallback(registration);
+                    }
+                } callbackGuard{*this, registration};
 
                 {
                     std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
@@ -3549,6 +3605,10 @@ namespace WPEFramework
             }
 
             LOGINFO(" CECDisable ARC stopped ");
+            {
+                std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
+                cecEnableStatus = false;
+            }
             if (smConnection != NULL)
             {
                 LOGWARN("Stop Thread %p", smConnection );
@@ -3578,19 +3638,9 @@ namespace WPEFramework
                 LOGWARN("Deleted Thread %p", smConnection );
 
                 std::lock_guard<std::recursive_mutex> connectionLock(_connectionMutex);
-                {
-                    std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
-                    cecEnableStatus = false;
-                }
                 smConnection->close();
                 delete smConnection;
                 smConnection = NULL;
-            }
-            else
-            {
-                std::lock_guard<std::recursive_mutex> connectionLock(_connectionMutex);
-                std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
-                cecEnableStatus = false;
             }
 
             {

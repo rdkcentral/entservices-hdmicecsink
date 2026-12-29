@@ -37,6 +37,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <memory>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <utility>
@@ -712,6 +713,14 @@ private:
             bool eligible;
             uint64_t session;
         };
+        struct NotificationRegistration {
+            std::mutex mutex;
+            std::condition_variable condition;
+            std::size_t activeCallbacks{0};
+            std::map<std::thread::id, std::size_t> callbacksByThread;
+        };
+        std::map<Exchange::IHdmiCecSink::INotification*,
+            std::shared_ptr<NotificationRegistration>> _notificationRegistrations;
         mutable std::mutex _deferredWakeNotificationMutex;
         std::condition_variable _deferredWakeNotificationCV;
         std::vector<DeferredWakeNotification> _deferredWakeNotifications;
@@ -733,7 +742,9 @@ private:
         bool canDispatchWakeLocked(const DeferredWakeNotification& notification) const;
         bool notifyWakeupFromStandby(const DeferredWakeNotification& notification);
         NotificationSnapshot snapshotNotifications() const;
-        bool isNotificationRegistered(Exchange::IHdmiCecSink::INotification* notification) const;
+        std::shared_ptr<NotificationRegistration> beginNotificationCallback(
+            Exchange::IHdmiCecSink::INotification* notification);
+        void finishNotificationCallback(const std::shared_ptr<NotificationRegistration>& registration);
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
         std::atomic<bool> cecEnableStatus;

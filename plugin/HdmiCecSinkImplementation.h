@@ -675,6 +675,19 @@ private:
                 subscribers.swap(other.subscribers);
                 other.retainedSubscribers = 0;
             }
+            NotificationSnapshot& operator=(NotificationSnapshot&& other) noexcept
+            {
+                if (this != &other) {
+                    for (std::size_t index = 0; index < retainedSubscribers; ++index) {
+                        subscribers[index]->Release();
+                    }
+                    subscribers.clear();
+                    retainedSubscribers = other.retainedSubscribers;
+                    subscribers.swap(other.subscribers);
+                    other.retainedSubscribers = 0;
+                }
+                return *this;
+            }
             ~NotificationSnapshot()
             {
                 for (std::size_t index = 0; index < retainedSubscribers; ++index) {
@@ -683,12 +696,9 @@ private:
             }
         };
         struct WakeDelivery {
-            explicit WakeDelivery(NotificationSnapshot&& notificationSnapshot)
-                : snapshot(std::move(notificationSnapshot))
-            {
-            }
             NotificationSnapshot snapshot;
             std::size_t nextSubscriber{0};
+            bool recipientsSelected{false};
             bool started{false};
         };
         struct DeferredWakeNotification {
@@ -714,19 +724,16 @@ private:
         bool _cecShuttingDown{false};
         bool _wakeNotificationThreadExit{false};
         std::thread _wakeNotificationThread;
-        std::mutex _wakeDispatchMutex;
-        std::condition_variable _wakeDispatchCondition;
-        std::size_t _activeWakeDispatches{0};
         WakeEligibility getWakeEligibility(const int logicalAddress) const;
         void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
         void invalidateWakeSession();
-        void waitForWakeDispatch();
-        void finishWakeDispatch();
         void processPendingWakeNotifications();
+        bool confirmWakePowerState(const DeferredWakeNotification& notification);
+        bool isWakeRequestCurrentLocked(const DeferredWakeNotification& notification) const;
         bool canDispatchWakeLocked(const DeferredWakeNotification& notification) const;
-        bool canDispatchWake(const DeferredWakeNotification& notification) const;
         bool notifyWakeupFromStandby(const DeferredWakeNotification& notification);
         NotificationSnapshot snapshotNotifications() const;
+        bool isNotificationRegistered(Exchange::IHdmiCecSink::INotification* notification) const;
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
         std::atomic<bool> cecEnableStatus;

@@ -20,6 +20,7 @@
 #include "L2TestsMock.h"
 #include <condition_variable>
 #include <fstream>
+#include <memory>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <interfaces/IHdmiCecSink.h>
@@ -3788,6 +3789,13 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
 {
     JSONRPC::LinkType<Core::JSON::IElement> jsonrpc(HDMICECSINK_CALLSIGN, HDMICECSINK_L2TEST_CALLSIGN);
     StrictMock<AsyncHandlerMock_HdmiCecSink> async_handler;
+    JsonObject enableParams, enableResult;
+    enableParams["enabled"] = true;
+    ASSERT_EQ(Core::ERROR_NONE, InvokeServiceMethod(
+        "org.rdk.HdmiCecSink", "setEnabled", enableParams, enableResult));
+    ASSERT_TRUE(enableResult.HasLabel("success"));
+    ASSERT_TRUE(enableResult["success"].Boolean());
+
     std::vector<FrameListener*> listenerSnapshot;
     {
         std::unique_lock<std::mutex> lock(m_frameListenerMutex);
@@ -3816,28 +3824,47 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     Exchange::IPowerManager* powerManager = controller->QueryInterface<Exchange::IPowerManager>();
     ASSERT_NE(nullptr, powerManager);
 
-    std::mutex deepSleepMutex;
-    std::condition_variable deepSleepCondition;
-    bool deepSleepCallArmed = false;
-    bool deepSleepCallEntered = false;
-    bool deepSleepCallReleased = false;
+    struct DeepSleepGateState {
+        std::mutex mutex;
+        std::condition_variable condition;
+        bool armed{false};
+        bool entered{false};
+        bool released{false};
+
+        void release()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                released = true;
+            }
+            condition.notify_all();
+        }
+    };
+    auto deepSleepGate = std::make_shared<DeepSleepGateState>();
+    struct DeepSleepGateReleaseGuard {
+        std::shared_ptr<DeepSleepGateState> gate;
+        ~DeepSleepGateReleaseGuard()
+        {
+            gate->release();
+        }
+    } deepSleepGateReleaseGuard{deepSleepGate};
     EXPECT_CALL(*p_powerManagerHalMock, PLAT_DS_SetDeepSleep(::testing::_, ::testing::_, ::testing::_))
-        .Times(5)
-        .WillRepeatedly(Invoke([&](uint32_t, bool* isGPIOWakeup, bool) {
-            std::unique_lock<std::mutex> lock(deepSleepMutex);
+        .Times(6)
+        .WillRepeatedly(Invoke([deepSleepGate](uint32_t, bool* isGPIOWakeup, bool) {
+            std::unique_lock<std::mutex> lock(deepSleepGate->mutex);
             if (isGPIOWakeup) {
                 *isGPIOWakeup = false;
             }
-            if (deepSleepCallArmed) {
-                deepSleepCallEntered = true;
-                deepSleepCondition.notify_all();
-                deepSleepCondition.wait(lock, [&]() { return deepSleepCallReleased; });
-                deepSleepCallArmed = false;
+            if (deepSleepGate->armed) {
+                deepSleepGate->entered = true;
+                deepSleepGate->condition.notify_all();
+                deepSleepGate->condition.wait(lock, [deepSleepGate]() { return deepSleepGate->released; });
+                deepSleepGate->armed = false;
             }
             return DEEPSLEEPMGR_SUCCESS;
         }));
     EXPECT_CALL(*p_powerManagerHalMock, PLAT_DS_DeepSleepWakeup())
-        .Times(5)
+        .Times(6)
         .WillRepeatedly(::testing::Return(DEEPSLEEPMGR_SUCCESS));
 
     const auto waitForPowerState = [powerManager](const PowerState state) {
@@ -3861,27 +3888,21 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     };
     const auto beginDeepSleep = [&]() {
         {
-            std::lock_guard<std::mutex> lock(deepSleepMutex);
-            deepSleepCallArmed = true;
-            deepSleepCallEntered = false;
-            deepSleepCallReleased = false;
+            std::lock_guard<std::mutex> lock(deepSleepGate->mutex);
+            deepSleepGate->armed = true;
+            deepSleepGate->entered = false;
+            deepSleepGate->released = false;
         }
         if (!setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP)) {
             return false;
         }
 
-        std::unique_lock<std::mutex> lock(deepSleepMutex);
-        return deepSleepCondition.wait_for(lock, std::chrono::seconds(5), [&]() {
-            return deepSleepCallEntered;
+        std::unique_lock<std::mutex> lock(deepSleepGate->mutex);
+        return deepSleepGate->condition.wait_for(lock, std::chrono::seconds(5), [&]() {
+            return deepSleepGate->entered;
         });
     };
-    const auto releaseDeepSleep = [&]() {
-        {
-            std::lock_guard<std::mutex> lock(deepSleepMutex);
-            deepSleepCallReleased = true;
-        }
-        deepSleepCondition.notify_all();
-    };
+    const auto releaseDeepSleep = [deepSleepGate]() { deepSleepGate->release(); };
     const auto exitDeepSleep = [&]() {
         releaseDeepSleep();
         return waitForPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
@@ -3963,6 +3984,17 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateE
     EXPECT_TRUE(waitForPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP));
     if (!requireLightSleepExit()) return;
     expectNoWakeBeforeExit();
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(activeSource, sizeof(activeSource));
+    expectNoWakeBeforeExit();
+    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby")));
+    if (!requireLightSleepExit()) return;
+    const uint32_t unregisteredSignalled = WaitForRequestStatus(300, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_FALSE(unregisteredSignalled & ON_WAKEUP_FROM_STANDBY);
+    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Subscribe<JsonObject>(
+        EVNT_TIMEOUT, _T("onWakeupFromStandby"),
+        &AsyncHandlerMock_HdmiCecSink::onWakeupFromStandby, &async_handler));
 
     cleanup();
 }

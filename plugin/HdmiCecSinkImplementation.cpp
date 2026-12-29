@@ -951,6 +951,7 @@ namespace WPEFramework
            snapshot.subscribers.assign(_hdmiCecSinkNotifications.begin(), _hdmiCecSinkNotifications.end());
            for (auto* subscriber : snapshot.subscribers) {
                subscriber->AddRef();
+               ++snapshot.retainedSubscribers;
            }
            return snapshot;
        }
@@ -958,7 +959,7 @@ namespace WPEFramework
        HdmiCecSinkImplementation::WakeEligibility HdmiCecSinkImplementation::getWakeEligibility(const int logicalAddress) const
        {
            std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
-           if (!cecEnableStatus) {
+           if (!cecEnableStatus || _cecShuttingDown) {
                return {false, _cecWakeSession};
            }
            const int tvLogicalAddress = m_logicalAddressAllocated;
@@ -975,36 +976,48 @@ namespace WPEFramework
                return;
            }
 
-           bool deliverNow = false;
            {
                std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
-               if (_wakeNotificationThreadExit || !cecEnableStatus || eligibility.session != _cecWakeSession) {
+               if (_wakeNotificationThreadExit || _cecShuttingDown || !cecEnableStatus ||
+                   eligibility.session != _cecWakeSession) {
                    return;
                }
 
-               if (devicePowerState.load() != PowerState::POWER_STATE_STANDBY_DEEP_SLEEP) {
-                   deliverNow = true;
-               } else {
-                   const auto duplicate = std::find_if(
-                       _deferredWakeNotifications.begin(), _deferredWakeNotifications.end(),
-                       [logicalAddress, &eligibility](const DeferredWakeNotification& pending) {
-                           return pending.logicalAddress == logicalAddress && pending.session == eligibility.session;
-                       });
-                   if (duplicate == _deferredWakeNotifications.end()) {
-                       _deferredWakeNotifications.push_back({
-                           logicalAddress,
-                           eligibility.session,
-                           std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)
-                       });
-                   }
+               const auto duplicate = std::find_if(
+                   _deferredWakeNotifications.begin(), _deferredWakeNotifications.end(),
+                   [logicalAddress, &eligibility](const DeferredWakeNotification& pending) {
+                       return pending.logicalAddress == logicalAddress && pending.session == eligibility.session;
+                   });
+               if (duplicate == _deferredWakeNotifications.end()) {
+                   _deferredWakeNotifications.push_back({
+                       logicalAddress,
+                       eligibility.session,
+                       std::chrono::steady_clock::now() + std::chrono::milliseconds(1500)
+                   });
+                   ++_wakeNotificationSequence;
                }
            }
 
-           if (deliverNow) {
-               notifyWakeupFromStandby(logicalAddress, eligibility.session);
-           } else {
-               _deferredWakeNotificationCV.notify_one();
+           _deferredWakeNotificationCV.notify_one();
+       }
+
+       bool HdmiCecSinkImplementation::isLiveWakeReady() const
+       {
+           if (!_powerManagerPlugin) {
+               LOGWARN("Cannot confirm PowerManager state for deferred CEC wake");
+               return false;
            }
+
+           PowerState liveState = PowerState::POWER_STATE_UNKNOWN;
+           PowerState previousState = PowerState::POWER_STATE_UNKNOWN;
+           const uint32_t status = _powerManagerPlugin->GetPowerState(liveState, previousState);
+           if (status != Core::ERROR_NONE) {
+               LOGWARN("GetPowerState failed while checking deferred CEC wake: %u", status);
+               return false;
+           }
+
+           return liveState == PowerState::POWER_STATE_ON ||
+               liveState == PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP;
        }
 
        void HdmiCecSinkImplementation::processPendingWakeNotifications()
@@ -1018,11 +1031,10 @@ namespace WPEFramework
                    continue;
                }
 
-               const auto now = std::chrono::steady_clock::now();
                _deferredWakeNotifications.erase(
                    std::remove_if(_deferredWakeNotifications.begin(), _deferredWakeNotifications.end(),
-                       [this, now](const DeferredWakeNotification& pending) {
-                           return pending.session != _cecWakeSession || pending.deadline <= now;
+                       [this](const DeferredWakeNotification& pending) {
+                           return pending.session != _cecWakeSession || _cecShuttingDown || !cecEnableStatus;
                        }),
                    _deferredWakeNotifications.end());
 
@@ -1030,17 +1042,32 @@ namespace WPEFramework
                    continue;
                }
 
-               const auto state = devicePowerState.load();
-               const bool wakeReady = state == PowerState::POWER_STATE_ON ||
-                   state == PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP;
-               if (wakeReady) {
-                   std::vector<DeferredWakeNotification> pending;
-                   pending.swap(_deferredWakeNotifications);
-                   lock.unlock();
-                   for (const auto& notification : pending) {
-                       notifyWakeupFromStandby(notification.logicalAddress, notification.session);
+               const auto pending = _deferredWakeNotifications;
+               const uint64_t observedSequence = _wakeNotificationSequence;
+               lock.unlock();
+               for (const auto& notification : pending) {
+                   if (!isLiveWakeReady()) {
+                       break;
                    }
-                   lock.lock();
+                   if (notifyWakeupFromStandby(notification.logicalAddress, notification.session)) {
+                       lock.lock();
+                       _deferredWakeNotifications.erase(
+                           std::remove_if(_deferredWakeNotifications.begin(), _deferredWakeNotifications.end(),
+                               [&notification](const DeferredWakeNotification& queued) {
+                                   return queued.logicalAddress == notification.logicalAddress &&
+                                       queued.session == notification.session;
+                               }),
+                           _deferredWakeNotifications.end());
+                       lock.unlock();
+                   }
+               }
+               lock.lock();
+
+               if (observedSequence != _wakeNotificationSequence) {
+                   continue;
+               }
+
+               if (_deferredWakeNotifications.empty()) {
                    continue;
                }
 
@@ -1049,7 +1076,11 @@ namespace WPEFramework
                    [](const DeferredWakeNotification& left, const DeferredWakeNotification& right) {
                        return left.deadline < right.deadline;
                    })->deadline;
-               _deferredWakeNotificationCV.wait_until(lock, nextDeadline);
+               if (nextDeadline > std::chrono::steady_clock::now()) {
+                   _deferredWakeNotificationCV.wait_until(lock, nextDeadline);
+               } else {
+                   _deferredWakeNotificationCV.wait(lock);
+               }
            }
        }
 
@@ -1077,6 +1108,7 @@ namespace WPEFramework
             {
                 std::lock_guard<std::mutex> lock(_instance->_deferredWakeNotificationMutex);
                 devicePowerState.store(newState);
+                ++_instance->_wakeNotificationSequence;
                 if(newState == WPEFramework::Exchange::IPowerManager::POWER_STATE_ON) {
                     powerState = DEVICE_POWER_STATE_ON;
                 } else {
@@ -1104,7 +1136,8 @@ namespace WPEFramework
             {
             if ( _instance->m_logicalAddressAllocated != LogicalAddress::UNREGISTERED )
             {
-                if ( powerState != DEVICE_POWER_STATE_ON )
+                if (currentState == WPEFramework::Exchange::IPowerManager::POWER_STATE_ON &&
+                    newState != WPEFramework::Exchange::IPowerManager::POWER_STATE_ON)
                 {
                    /*  reset the current active source when TV on going to standby */
                                    HdmiCecSinkImplementation::_instance->m_currentActiveSource = -1;
@@ -2060,25 +2093,34 @@ namespace WPEFramework
             }
         }
 
-        void HdmiCecSinkImplementation::notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const
+        bool HdmiCecSinkImplementation::notifyWakeupFromStandby(const int logicalAddress, const uint64_t session) const
         {
             {
                 std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
-                if (!cecEnableStatus || session != _cecWakeSession) {
-                    return;
+                if (!cecEnableStatus || _cecShuttingDown || session != _cecWakeSession) {
+                    return false;
                 }
+            }
+            if (!isLiveWakeReady()) {
+                return false;
             }
 
             auto snapshot = snapshotNotifications();
+            bool delivered = false;
             for (auto* subscriber : snapshot.subscribers) {
                 {
                     std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
-                    if (!cecEnableStatus || session != _cecWakeSession) {
-                        break;
+                    if (!cecEnableStatus || _cecShuttingDown || session != _cecWakeSession) {
+                        return delivered;
                     }
                 }
+                if (!isLiveWakeReady()) {
+                    return delivered;
+                }
                 subscriber->OnWakeupFromStandby(logicalAddress);
+                delivered = true;
             }
+            return true;
         }
 
         void HdmiCecSinkImplementation::updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr)
@@ -3243,6 +3285,7 @@ namespace WPEFramework
                 std::lock_guard<std::mutex> lock(_deferredWakeNotificationMutex);
                 ++_cecWakeSession;
                 _tvInStandby = powerState != DEVICE_POWER_STATE_ON;
+                _cecShuttingDown = false;
                 cecEnableStatus = true;
             }
 
@@ -3267,7 +3310,7 @@ namespace WPEFramework
                     LOGWARN("CEC Already Disabled ");
                     return;
                 }
-                cecEnableStatus = false;
+                _cecShuttingDown = true;
                 ++_cecWakeSession;
                 _deferredWakeNotifications.clear();
             }
@@ -3283,10 +3326,6 @@ namespace WPEFramework
             }
 
             LOGINFO(" CECDisable ARC stopped ");
-            {
-                std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
-                m_logicalAddressAllocated = LogicalAddress::UNREGISTERED;
-            }
             if (smConnection != NULL)
             {
                 LOGWARN("Stop Thread %p", smConnection );
@@ -3318,6 +3357,12 @@ namespace WPEFramework
                 smConnection->close();
                 delete smConnection;
                 smConnection = NULL;
+            }
+
+            {
+                std::lock_guard<std::mutex> wakeLock(_deferredWakeNotificationMutex);
+                m_logicalAddressAllocated = LogicalAddress::UNREGISTERED;
+                cecEnableStatus = false;
             }
 
             /* marking as intended*/

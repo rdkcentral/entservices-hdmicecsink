@@ -59,7 +59,9 @@ The HDMI CEC Sink plugin is a comprehensive HDMI-CEC (Consumer Electronics Contr
 When a set-top box or Blu-ray player powers on:
 1. Device sends Image View On command to TV
 2. TV automatically powers on and switches to the correct HDMI input
-3. User sees content immediately without manual TV control
+3. User sees content without manual TV control
+
+If the TV is in deep sleep, the sink briefly waits for it to leave deep sleep before notifying the UI to power on.
 
 **Scenario 2: System Standby**
 When user presses standby on TV remote:
@@ -97,7 +99,7 @@ When audio receiver is connected:
 - Reduced customer support calls for input selection issues
 
 **Gaming Console Integration**
-- Instant TV power-on when console starts
+- Automatic TV power-on when console starts
 - Automatic HDMI input selection for gaming
 - Reduced latency through optimized CEC handshaking
 - Game Mode activation coordination
@@ -154,7 +156,7 @@ The plugin exposes a comprehensive JSONRPC API for application integration:
 - CEC command transmission: < 50ms typical
 - Device discovery: 2-5 seconds for full bus enumeration
 - API call latency: < 100ms for most operations
-- Event notification delay: < 50ms from hardware event to JSONRPC event
+- Event notification delay: < 50ms from hardware event to JSONRPC event, except for notifications deferred while waiting for deep sleep to exit. For `onWakeupFromStandby`, the sink waits in 50ms intervals for up to 1 second of polling delays before sending the event.
 
 **Reliability**
 - Automatic retry mechanism for critical commands (up to 3 attempts)

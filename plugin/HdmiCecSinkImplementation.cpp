@@ -733,6 +733,8 @@ namespace WPEFramework
            HdmiCecSinkImplementation::_instance = this;
            smConnection = NULL;
            cecEnableStatus = false;
+           _cecWakeSession.store(0);
+           _cecWakeSessionActive.store(false);
            HdmiCecSinkImplementation::_instance->m_numberOfDevices = 0;
            m_logicalAddressAllocated = LogicalAddress::UNREGISTERED;
            m_currentActiveSource = -1;
@@ -887,6 +889,46 @@ namespace WPEFramework
             * refreshes hdmiInputs/HdmiArcPortID but does not restart threads. */
             InitializeAfterDSReady();
         }
+        else if (ev == EV_NOTIFY_ACTIVE_SOURCE || ev == EV_NOTIFY_IMAGE_VIEW_ON || ev == EV_NOTIFY_TEXT_VIEW_ON) {
+            HdmiCecSinkImplementation::_instance->dispatchDeferredWakeNotification(
+                boost::get<DeferredWakeNotification>(params));
+        }
+       }
+
+       void HdmiCecSinkImplementation::dispatchDeferredWakeNotification(
+           const DeferredWakeNotification& notification)
+       {
+           if (!isCecWakeSessionCurrent(notification.cecSession)) {
+               return;
+           }
+
+           switch (notification.event) {
+           case EV_NOTIFY_ACTIVE_SOURCE:
+               notifyActiveSource(notification.logicalAddress, notification.cecSession);
+               break;
+           case EV_NOTIFY_IMAGE_VIEW_ON:
+               notifyImageViewOn(notification.logicalAddress, notification.cecSession);
+               break;
+           case EV_NOTIFY_TEXT_VIEW_ON:
+               notifyTextViewOn(notification.logicalAddress, notification.cecSession);
+               break;
+           default: break;
+           }
+       }
+
+       bool HdmiCecSinkImplementation::captureCecWakeSession(uint64_t& session) const
+       {
+           if (!_cecWakeSessionActive.load()) {
+               return false;
+           }
+
+           session = _cecWakeSession.load();
+           return _cecWakeSessionActive.load() && session == _cecWakeSession.load();
+       }
+
+       bool HdmiCecSinkImplementation::isCecWakeSessionCurrent(uint64_t session) const
+       {
+           return session != 0 && _cecWakeSessionActive.load() && _cecWakeSession.load() == session;
        }
 
        void HdmiCecSinkImplementation::onPresentationLanguageChanged(const string& presentationLanguage)
@@ -911,6 +953,7 @@ namespace WPEFramework
                     currentState, newState);
             LOGWARN(" m_logicalAddressAllocated 0x%x CEC enable status %d \n",_instance->m_logicalAddressAllocated,_instance->cecEnableStatus);
             devicePowerState.store(newState);
+
             if(newState == WPEFramework::Exchange::IPowerManager::POWER_STATE_ON)
             {
                 powerState.store(DEVICE_POWER_STATE_ON); 
@@ -933,9 +976,10 @@ namespace WPEFramework
                 {
                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus = PowerStatus(powerState.load());
 
-                    if ( powerState.load() != DEVICE_POWER_STATE_ON )
+                    if (currentState == PowerState::POWER_STATE_ON &&
+                        newState != PowerState::POWER_STATE_ON)
                     {
-                        /*  reset the current active source when TV on going to standby */
+                        /* Clear the active source when leaving ON, not between standby states. */
                         HdmiCecSinkImplementation::_instance->m_currentActiveSource = -1;
                     }
                     /* Initiate a ping straight away */
@@ -947,6 +991,7 @@ namespace WPEFramework
             {
                 LOGWARN("CEC not Enabled\n");
             }
+
        }
 
 
@@ -1874,18 +1919,40 @@ namespace WPEFramework
                 return;
             }
 
-            if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
-                    _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
+            if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
+                uint64_t cecSession = 0;
+                if (!_instance->captureCecWakeSession(cecSession)) {
+                    return;
+                }
+                LOGINFO("updateImageViewOn: device in DEEPSLEEP, dispatching bounded notify from worker, logicalAddress=%d", logicalAddress);
+                _instance->dispatchEvent(EV_NOTIFY_IMAGE_VIEW_ON,
+                    DeferredWakeNotification{EV_NOTIFY_IMAGE_VIEW_ON, logicalAddress, cecSession});
+                return;
+            }
+
+            _instance->notifyImageViewOn(logicalAddress);
+        }
+
+        void HdmiCecSinkImplementation::notifyImageViewOn(const int logicalAddress, uint64_t cecSession)
+        {
+            if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                return;
+            }
+            if (cecSession != 0 ||
+                (_instance->deviceList[logicalAddress].m_isDevicePresent &&
+                 _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY))
             {
                 /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
-                std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
-                while (index != _hdmiCecSinkNotifications.end()) {
-                    (*index)->OnWakeupFromStandby(logicalAddress);
-                    index++;
-                }
+                _instance->notifyWakeupFromStandby(logicalAddress, cecSession);
+            }
+            if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                return;
             }
             std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
             while (index != _hdmiCecSinkNotifications.end()) {
+                if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                    return;
+                }
                 (*index)->OnImageViewOnMsg(logicalAddress);
                 index++;
             }
@@ -1905,23 +1972,87 @@ namespace WPEFramework
                 return;
             }
 
-            if (_instance->deviceList[logicalAddress].m_isDevicePresent &&
-                    _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
+            if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
+                uint64_t cecSession = 0;
+                if (!_instance->captureCecWakeSession(cecSession)) {
+                    return;
+                }
+                LOGINFO("updateTextViewOn: device in DEEPSLEEP, dispatching bounded notify from worker, logicalAddress=%d", logicalAddress);
+                _instance->dispatchEvent(EV_NOTIFY_TEXT_VIEW_ON,
+                    DeferredWakeNotification{EV_NOTIFY_TEXT_VIEW_ON, logicalAddress, cecSession});
+                return;
+            }
+
+            _instance->notifyTextViewOn(logicalAddress);
+        }
+
+        void HdmiCecSinkImplementation::notifyTextViewOn(const int logicalAddress, uint64_t cecSession)
+        {
+            if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                return;
+            }
+            if (cecSession != 0 ||
+                (_instance->deviceList[logicalAddress].m_isDevicePresent &&
+                 _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY))
             {
-                    /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
-                    std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
-                    while (index != _hdmiCecSinkNotifications.end()) {
-                        (*index)->OnWakeupFromStandby(logicalAddress);
-                        index++;
-                    }
+                /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
+                _instance->notifyWakeupFromStandby(logicalAddress, cecSession);
+            }
+            if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                return;
             }
             std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
             while (index != _hdmiCecSinkNotifications.end()) {
+                if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                    return;
+                }
                 (*index)->OnTextViewOnMsg(logicalAddress);
                 index++;
             }
         }
 
+        void HdmiCecSinkImplementation::notifyWakeupFromStandby(const int logicalAddress, uint64_t cecSession) const
+        {
+            constexpr auto kPollInterval = std::chrono::milliseconds(50);
+            constexpr auto kMaxWait = std::chrono::milliseconds(1500);
+            constexpr int kLogEveryNPolls = 5;
+            const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
+
+            int pollCount = 0;
+            while (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP
+                   && (cecSession == 0 || isCecWakeSessionCurrent(cecSession))
+                   && std::chrono::steady_clock::now() < deadline) {
+                if ((pollCount % kLogEveryNPolls) == 0) {
+                    LOGINFO("notifyWakeupFromStandby: still DEEPSLEEP after %lldms, logicalAddress=%d",
+                        static_cast<long long>(pollCount) * kPollInterval.count(), logicalAddress);
+                }
+                ++pollCount;
+                std::this_thread::sleep_for(kPollInterval);
+            }
+
+            if (pollCount > 0) {
+                if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
+                    LOGWARN("notifyWakeupFromStandby: timed out after %lldms still DEEPSLEEP, notifying anyway, logicalAddress=%d",
+                        static_cast<long long>(kMaxWait.count()), logicalAddress);
+                } else {
+                    LOGINFO("notifyWakeupFromStandby: DEEPSLEEP cleared after %lldms, notifying logicalAddress=%d",
+                        static_cast<long long>(pollCount) * kPollInterval.count(), logicalAddress);
+                }
+            }
+
+            if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                return;
+            }
+
+            std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
+            while (index != _hdmiCecSinkNotifications.end()) {
+                if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                    return;
+                }
+                (*index)->OnWakeupFromStandby(logicalAddress);
+                index++;
+            }
+        }
 
         void HdmiCecSinkImplementation::updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr)
         {
@@ -2147,7 +2278,6 @@ namespace WPEFramework
 
     void HdmiCecSinkImplementation::updateActiveSource(const int logical_address, const ActiveSource &source )
            {
-               JsonObject params;
             if(!HdmiCecSinkImplementation::_instance)
             {
                return;
@@ -2158,35 +2288,58 @@ namespace WPEFramework
                 return;
             }
 
-            if( logical_address != _instance->m_logicalAddressAllocated )
+            if ( logical_address == _instance->m_logicalAddressAllocated ) {
+                return;
+            }
+
+            // Device-list bookkeeping always runs synchronously, in message order.
+            if ( _instance->m_currentActiveSource != -1 )
             {
-                if ( _instance->m_currentActiveSource != -1 )
-                {
-                    _instance->deviceList[_instance->m_currentActiveSource].m_isActiveSource = false;
+                _instance->deviceList[_instance->m_currentActiveSource].m_isActiveSource = false;
+            }
+
+            _instance->deviceList[logical_address].m_isActiveSource = true;
+            _instance->deviceList[logical_address].update(source.physicalAddress);
+            _instance->m_currentActiveSource = logical_address;
+
+            if (devicePowerState.load() == WPEFramework::Exchange::IPowerManager::POWER_STATE_STANDBY_DEEP_SLEEP) {
+                uint64_t cecSession = 0;
+                if (!_instance->captureCecWakeSession(cecSession)) {
+                    return;
                 }
+                LOGINFO("updateActiveSource: device in DEEPSLEEP, dispatching bounded notify from worker, logical_address=%d", logical_address);
+                _instance->dispatchEvent(EV_NOTIFY_ACTIVE_SOURCE,
+                    DeferredWakeNotification{EV_NOTIFY_ACTIVE_SOURCE, logical_address, cecSession});
+                return;
+            }
 
-                _instance->deviceList[logical_address].m_isActiveSource = true;
-                _instance->deviceList[logical_address].update(source.physicalAddress);
-                _instance->m_currentActiveSource = logical_address;
+            _instance->notifyActiveSource(logical_address);
+           }
 
-                if (_instance->deviceList[logical_address].m_isDevicePresent &&
-                                    _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY)
+           void HdmiCecSinkImplementation::notifyActiveSource(const int logical_address, uint64_t cecSession)
+           {
+                if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                    return;
+                }
+                if (cecSession != 0 ||
+                    (_instance->deviceList[logical_address].m_isDevicePresent &&
+                     _instance->deviceList[_instance->m_logicalAddressAllocated].m_powerStatus.toInt() == PowerStatus::STANDBY))
                 {
                      /* Bringing TV out of standby is handled by application.notify UI to bring the TV out of standby */
-                     std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
-                     while (index != _hdmiCecSinkNotifications.end()) {
-                        (*index)->OnWakeupFromStandby(logical_address);
-                        index++;
-                    }
+                     _instance->notifyWakeupFromStandby(logical_address, cecSession);
                 }
-
-                string physicalAddress = _instance->deviceList[logical_address].m_physicalAddr.toString().c_str(); 
+                if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                    return;
+                }
+                string physicalAddress = _instance->deviceList[logical_address].m_physicalAddr.toString().c_str();
                 std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
                 while (index != _hdmiCecSinkNotifications.end()) {
+                    if (cecSession != 0 && !isCecWakeSessionCurrent(cecSession)) {
+                        return;
+                    }
                     (*index)->OnActiveSourceChange(logical_address, physicalAddress);
                     index++;
                 }
-            }
            }
 
                 void HdmiCecSinkImplementation::requestShortaudioDescriptor()
@@ -3042,6 +3195,7 @@ namespace WPEFramework
             std::lock_guard<std::mutex> lock(m_enableMutex);
         JsonObject params;
             LOGINFO("Entered CECEnable");
+
             if (cecEnableStatus)
             {
                 LOGWARN("CEC Already Enabled");
@@ -3092,9 +3246,10 @@ namespace WPEFramework
             m_pollThreadState = POLL_THREAD_STATE_POLL;
             m_pollNextState = POLL_THREAD_STATE_NONE;
             m_pollThreadExit = false;
-            m_pollThread = std::thread(threadRun);
-
+            _cecWakeSession.fetch_add(1);
+            _cecWakeSessionActive.store(true);
             cecEnableStatus = true;
+            m_pollThread = std::thread(threadRun);
 
             params["cecEnable"] = string("true");
             std::list<Exchange::IHdmiCecSink::INotification*>::const_iterator index(_hdmiCecSinkNotifications.begin());
@@ -3111,11 +3266,15 @@ namespace WPEFramework
             std::lock_guard<std::mutex> lock(m_enableMutex);
             JsonObject params;
             LOGINFO("Entered CECDisable ");
+
             if(!cecEnableStatus)
             {
                 LOGWARN("CEC Already Disabled ");
                 return;
             }
+
+            _cecWakeSessionActive.store(false);
+            _cecWakeSession.fetch_add(1);
 
             if(m_currentArcRoutingState != ARC_STATE_ARC_TERMINATED)
             {

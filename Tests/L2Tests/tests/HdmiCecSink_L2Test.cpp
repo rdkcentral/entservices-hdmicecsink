@@ -20,6 +20,7 @@
 #include "L2TestsMock.h"
 #include <condition_variable>
 #include <fstream>
+#include <memory>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <interfaces/IHdmiCecSink.h>
@@ -552,6 +553,8 @@ protected:
     IARM_EventHandler_t powerEventHandler = nullptr;
     FrameListener* registeredListener = nullptr;
     std::vector<FrameListener*> listeners;
+    std::mutex m_frameListenerMutex;
+    std::condition_variable m_frameListenerCondition;
 
     Core::ProxyType<RPC::InvokeServerType<1, 0, 4>> HdmiCecSink_Engine;
     Core::ProxyType<RPC::CommunicatorClient> HdmiCecSink_Client;
@@ -664,7 +667,11 @@ HdmiCecSink_L2Test_STANDBY::HdmiCecSink_L2Test_STANDBY()
     ON_CALL(*p_connectionMock, addFrameListener(::testing::_))
         .WillByDefault([this](FrameListener* listener) {
             printf("[TEST] addFrameListener called with address: %p\n", static_cast<void*>(listener));
-            this->listeners.push_back(listener);
+            {
+                std::lock_guard<std::mutex> lock(this->m_frameListenerMutex);
+                this->listeners.push_back(listener);
+            }
+            this->m_frameListenerCondition.notify_all();
         });
 
     ON_CALL(*p_connectionMock, open())
@@ -1010,6 +1017,7 @@ uint32_t HdmiCecSink_L2Test::WaitForRequestStatus(uint32_t timeout_ms, HdmiCecSi
         }
     }
     signalled = m_event_signalled;
+    m_event_signalled &= ~expected_status;
     return signalled;
 }
 
@@ -1027,6 +1035,7 @@ uint32_t HdmiCecSink_L2Test_STANDBY::WaitForRequestStatus(uint32_t timeout_ms, H
         }
     }
     signalled = m_event_signalled;
+    m_event_signalled &= ~expected_status;
     return signalled;
 }
 
@@ -3774,6 +3783,222 @@ TEST_F(HdmiCecSink_L2Test_STANDBY, InjectWakeupFromStandbyFrameAndVerifyEvent)
     EXPECT_TRUE(signalled & ON_WAKEUP_FROM_STANDBY);
 
     jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
+}
+
+TEST_F(HdmiCecSink_L2Test_STANDBY, DeferredWakeFramesWaitForConfirmedPowerStateExit)
+{
+    JSONRPC::LinkType<Core::JSON::IElement> jsonrpc(HDMICECSINK_CALLSIGN, HDMICECSINK_L2TEST_CALLSIGN);
+    StrictMock<AsyncHandlerMock_HdmiCecSink> async_handler;
+    JsonObject enableParams, enableResult;
+    enableParams["enabled"] = true;
+    ASSERT_EQ(Core::ERROR_NONE, InvokeServiceMethod(
+        "org.rdk.HdmiCecSink", "setEnabled", enableParams, enableResult));
+    ASSERT_TRUE(enableResult.HasLabel("success"));
+    ASSERT_TRUE(enableResult["success"].Boolean());
+
+    std::vector<FrameListener*> listenerSnapshot;
+    {
+        std::unique_lock<std::mutex> lock(m_frameListenerMutex);
+        ASSERT_TRUE(m_frameListenerCondition.wait_for(lock, std::chrono::seconds(5), [this]() {
+            return !listeners.empty();
+        })) << "Timed out waiting for FrameListener registration.";
+        listenerSnapshot = listeners;
+    }
+
+    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Subscribe<JsonObject>(
+        EVNT_TIMEOUT, _T("onWakeupFromStandby"),
+        &AsyncHandlerMock_HdmiCecSink::onWakeupFromStandby, &async_handler));
+    EXPECT_CALL(async_handler, onWakeupFromStandby(::testing::_))
+        .Times(4)
+        .WillRepeatedly(Invoke(this, &HdmiCecSink_L2Test_STANDBY::onWakeupFromStandby));
+
+    auto engine = Core::ProxyType<RPC::InvokeServerType<1, 0, 4>>::Create();
+    auto client = Core::ProxyType<RPC::CommunicatorClient>::Create(
+        Core::NodeId("/tmp/communicator"), Core::ProxyType<Core::IIPCServer>(engine));
+#if ((THUNDER_VERSION == 2) || ((THUNDER_VERSION == 4) && (THUNDER_VERSION_MINOR == 2)))
+    engine->Announcements(client->Announcement());
+#endif
+    ASSERT_TRUE(client.IsValid());
+    PluginHost::IShell* controller = client->Open<PluginHost::IShell>(_T("org.rdk.PowerManager"), ~0, 3000);
+    ASSERT_NE(nullptr, controller);
+    Exchange::IPowerManager* powerManager = controller->QueryInterface<Exchange::IPowerManager>();
+    ASSERT_NE(nullptr, powerManager);
+
+    struct DeepSleepGateState {
+        std::mutex mutex;
+        std::condition_variable condition;
+        bool armed{false};
+        bool entered{false};
+        bool released{false};
+
+        void release()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                released = true;
+            }
+            condition.notify_all();
+        }
+    };
+    auto deepSleepGate = std::make_shared<DeepSleepGateState>();
+    struct DeepSleepGateReleaseGuard {
+        std::shared_ptr<DeepSleepGateState> gate;
+        ~DeepSleepGateReleaseGuard()
+        {
+            gate->release();
+        }
+    } deepSleepGateReleaseGuard{deepSleepGate};
+    EXPECT_CALL(*p_powerManagerHalMock, PLAT_DS_SetDeepSleep(::testing::_, ::testing::_, ::testing::_))
+        .Times(6)
+        .WillRepeatedly(Invoke([deepSleepGate](uint32_t, bool* isGPIOWakeup, bool) {
+            std::unique_lock<std::mutex> lock(deepSleepGate->mutex);
+            if (isGPIOWakeup) {
+                *isGPIOWakeup = false;
+            }
+            if (deepSleepGate->armed) {
+                deepSleepGate->entered = true;
+                deepSleepGate->condition.notify_all();
+                deepSleepGate->condition.wait(lock, [deepSleepGate]() { return deepSleepGate->released; });
+                deepSleepGate->armed = false;
+            }
+            return DEEPSLEEPMGR_SUCCESS;
+        }));
+    EXPECT_CALL(*p_powerManagerHalMock, PLAT_DS_DeepSleepWakeup())
+        .Times(6)
+        .WillRepeatedly(::testing::Return(DEEPSLEEPMGR_SUCCESS));
+
+    const auto waitForPowerState = [powerManager](const PowerState state) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            PowerState currentState = PowerState::POWER_STATE_UNKNOWN;
+            PowerState previousState = PowerState::POWER_STATE_UNKNOWN;
+            if (powerManager->GetPowerState(currentState, previousState) != Core::ERROR_NONE) {
+                return false;
+            }
+            if (currentState == state) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        } while (std::chrono::steady_clock::now() < deadline);
+        return false;
+    };
+    const auto setPowerState = [powerManager, &waitForPowerState](const PowerState state) {
+        return powerManager->SetPowerState(0, state, "cec-wake-test") == Core::ERROR_NONE &&
+            waitForPowerState(state);
+    };
+    const auto beginDeepSleep = [&]() {
+        {
+            std::lock_guard<std::mutex> lock(deepSleepGate->mutex);
+            deepSleepGate->armed = true;
+            deepSleepGate->entered = false;
+            deepSleepGate->released = false;
+        }
+        if (!setPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP)) {
+            return false;
+        }
+
+        std::unique_lock<std::mutex> lock(deepSleepGate->mutex);
+        return deepSleepGate->condition.wait_for(lock, std::chrono::seconds(5), [&]() {
+            return deepSleepGate->entered;
+        });
+    };
+    const auto releaseDeepSleep = [deepSleepGate]() { deepSleepGate->release(); };
+    const auto exitDeepSleep = [&]() {
+        releaseDeepSleep();
+        return waitForPowerState(PowerState::POWER_STATE_STANDBY_LIGHT_SLEEP);
+    };
+    const auto injectFrame = [&listenerSnapshot](const uint8_t* bytes, const size_t size) {
+        CECFrame frame(bytes, size);
+        for (auto* listener : listenerSnapshot) {
+            if (listener) {
+                listener->notify(frame);
+            }
+        }
+    };
+    const auto expectNoWakeBeforeExit = [this]() {
+        const uint32_t signalled = WaitForRequestStatus(250, ON_WAKEUP_FROM_STANDBY);
+        EXPECT_FALSE(signalled & ON_WAKEUP_FROM_STANDBY);
+    };
+    const auto verifyWakeAfterExit = [this]() {
+        const uint32_t signalled = WaitForRequestStatus(EVNT_TIMEOUT, ON_WAKEUP_FROM_STANDBY);
+        EXPECT_TRUE(signalled & ON_WAKEUP_FROM_STANDBY);
+    };
+
+    const uint8_t activeSource[] = { 0x4F, 0x82, 0x10, 0x00 };
+    const uint8_t imageViewOn[] = { 0x40, 0x04 };
+    const uint8_t textViewOn[] = { 0x40, 0x0D };
+    const auto cleanup = [&]() {
+        releaseDeepSleep();
+        jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
+        powerManager->Release();
+        controller->Release();
+    };
+    const auto requireDeepSleepEntry = [&]() {
+        if (beginDeepSleep()) {
+            return true;
+        }
+        ADD_FAILURE() << "PowerManager did not enter the gated deep-sleep call";
+        cleanup();
+        return false;
+    };
+    const auto requireLightSleepExit = [&]() {
+        if (exitDeepSleep()) {
+            return true;
+        }
+        ADD_FAILURE() << "PowerManager did not confirm the deep-sleep exit";
+        cleanup();
+        return false;
+    };
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(activeSource, sizeof(activeSource));
+    expectNoWakeBeforeExit();
+    if (!requireLightSleepExit()) return;
+    verifyWakeAfterExit();
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(imageViewOn, sizeof(imageViewOn));
+    expectNoWakeBeforeExit();
+    if (!requireLightSleepExit()) return;
+    verifyWakeAfterExit();
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(textViewOn, sizeof(textViewOn));
+    const uint32_t firstTextWait = WaitForRequestStatus(1400, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_FALSE(firstTextWait & ON_WAKEUP_FROM_STANDBY);
+    injectFrame(textViewOn, sizeof(textViewOn));
+    expectNoWakeBeforeExit();
+    if (!requireLightSleepExit()) return;
+    verifyWakeAfterExit();
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(textViewOn, sizeof(textViewOn));
+    expectNoWakeBeforeExit();
+    if (!requireLightSleepExit()) return;
+    const uint32_t textViewWake = WaitForRequestStatus(EVNT_TIMEOUT, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_TRUE(textViewWake & ON_WAKEUP_FROM_STANDBY)
+        << "Text View On received before the deadline should wake after Deep Sleep exits.";
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(textViewOn, sizeof(textViewOn));
+    const uint32_t timedOutSignalled = WaitForRequestStatus(1700, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_FALSE(timedOutSignalled & ON_WAKEUP_FROM_STANDBY);
+    EXPECT_TRUE(waitForPowerState(PowerState::POWER_STATE_STANDBY_DEEP_SLEEP));
+    if (!requireLightSleepExit()) return;
+    expectNoWakeBeforeExit();
+
+    if (!requireDeepSleepEntry()) return;
+    injectFrame(activeSource, sizeof(activeSource));
+    expectNoWakeBeforeExit();
+    jsonrpc.Unsubscribe(EVNT_TIMEOUT, _T("onWakeupFromStandby"));
+    if (!requireLightSleepExit()) return;
+    const uint32_t unregisteredSignalled = WaitForRequestStatus(300, ON_WAKEUP_FROM_STANDBY);
+    EXPECT_FALSE(unregisteredSignalled & ON_WAKEUP_FROM_STANDBY);
+    ASSERT_EQ(Core::ERROR_NONE, jsonrpc.Subscribe<JsonObject>(
+        EVNT_TIMEOUT, _T("onWakeupFromStandby"),
+        &AsyncHandlerMock_HdmiCecSink::onWakeupFromStandby, &async_handler));
+
+    cleanup();
 }
 
 TEST_F(HdmiCecSink_L2Test, ActiveSourceFrameBroadcastIgnoreTest)

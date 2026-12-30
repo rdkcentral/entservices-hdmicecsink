@@ -36,7 +36,13 @@
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <memory>
+#include <map>
+#include <atomic>
 #include <chrono>
+#include <utility>
+#include <vector>
+#include <cstddef>
 
 #include "UtilsLogging.h"
 #include <interfaces/IPowerManager.h>
@@ -534,9 +540,13 @@ private:
 			std::string mapToIso639_2(const string& lang_BCP47);
             int m_currentActiveSource;
             void updateInActiveSource(const int logical_address, const InActiveSource &source );
+            // State update and frame notification run synchronously; only wake notification is deferred.
             void updateActiveSource(const int logical_address, const ActiveSource &source );
+            void notifyActiveSource(const int logical_address, const string& physicalAddress);
             void updateTextViewOn(const int logicalAddress);
+            void notifyTextViewOn(const int logicalAddress);
             void updateImageViewOn(const int logicalAddress);
+            void notifyImageViewOn(const int logicalAddress);
             void updateDeviceChain(const LogicalAddress &logicalAddress, const PhysicalAddress &phy_addr);
             void getActiveRoute(const LogicalAddress &logicalAddress, std::vector<uint8_t> &route);
             void removeDevice(const int logicalAddress);
@@ -654,9 +664,80 @@ private:
         void InitializePowerManager(PluginHost::IShell *service);
         //End methods
         std::string logicalAddressDeviceType;
+        struct NotificationSnapshot {
+            std::vector<Exchange::IHdmiCecSink::INotification*> subscribers;
+            std::size_t retainedSubscribers{0};
+            NotificationSnapshot() = default;
+            NotificationSnapshot(const NotificationSnapshot&) = delete;
+            NotificationSnapshot& operator=(const NotificationSnapshot&) = delete;
+            NotificationSnapshot(NotificationSnapshot&& other) noexcept
+                : retainedSubscribers(other.retainedSubscribers)
+            {
+                subscribers.swap(other.subscribers);
+                other.retainedSubscribers = 0;
+            }
+            NotificationSnapshot& operator=(NotificationSnapshot&& other) noexcept
+            {
+                if (this != &other) {
+                    for (std::size_t index = 0; index < retainedSubscribers; ++index) {
+                        subscribers[index]->Release();
+                    }
+                    subscribers.clear();
+                    retainedSubscribers = other.retainedSubscribers;
+                    subscribers.swap(other.subscribers);
+                    other.retainedSubscribers = 0;
+                }
+                return *this;
+            }
+            ~NotificationSnapshot()
+            {
+                for (std::size_t index = 0; index < retainedSubscribers; ++index) {
+                    subscribers[index]->Release();
+                }
+            }
+        };
+        struct WakeDelivery {
+            NotificationSnapshot snapshot;
+            std::size_t nextSubscriber{0};
+            bool recipientsSelected{false};
+            bool started{false};
+        };
+        struct DeferredWakeNotification {
+            int logicalAddress;
+            uint64_t session;
+            uint64_t generation;
+            std::chrono::steady_clock::time_point deadline;
+            std::shared_ptr<WakeDelivery> delivery;
+        };
+        struct WakeEligibility {
+            bool eligible;
+            uint64_t session;
+        };
+        mutable std::mutex _deferredWakeNotificationMutex;
+        std::condition_variable _deferredWakeNotificationCV;
+        std::vector<DeferredWakeNotification> _deferredWakeNotifications;
+        uint64_t _cecWakeSession{0};
+        uint64_t _wakeNotificationSequence{0};
+        uint64_t _powerModeNotificationSequence{0};
+        Exchange::IPowerManager::PowerState _confirmedWakePowerState{
+            Exchange::IPowerManager::POWER_STATE_UNKNOWN};
+        bool _tvInStandby{false};
+        bool _cecShuttingDown{false};
+        bool _wakeNotificationThreadExit{false};
+        std::thread _wakeNotificationThread;
+        WakeEligibility getWakeEligibility(const int logicalAddress) const;
+        void queueWakeupFromStandby(const int logicalAddress, const WakeEligibility& eligibility);
+        void invalidateWakeSession();
+        void processPendingWakeNotifications();
+        bool confirmWakePowerState(const DeferredWakeNotification& notification);
+        bool isWakeRequestCurrentLocked(const DeferredWakeNotification& notification) const;
+        bool canDispatchWakeLocked(const DeferredWakeNotification& notification) const;
+        bool notifyWakeupFromStandby(const DeferredWakeNotification& notification);
+        NotificationSnapshot snapshotNotifications() const;
+        bool beginNotificationCallback(Exchange::IHdmiCecSink::INotification* notification);
         bool cecSettingEnabled;
         bool cecOTPSettingEnabled;
-        bool cecEnableStatus;
+        std::atomic<bool> cecEnableStatus;
         bool hdmiCecAudioDeviceConnected;
         bool m_isHdmiInConnected;
         int  m_numofHdmiInput;
@@ -669,6 +750,7 @@ private:
         uint32_t m_sleepTime;
         std::mutex m_pollExitMutex;
         std::mutex m_enableMutex;
+        std::recursive_mutex _connectionMutex;
         /* Send Key event related */
         bool m_sendKeyEventThreadExit;
         bool m_sendKeyEventThreadRun;
